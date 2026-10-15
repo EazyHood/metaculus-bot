@@ -1,3 +1,15 @@
+# Metaculus FutureEval bot (EazyHood)
+
+Based on [Metaculus/metac-bot-template](https://github.com/Metaculus/metac-bot-template). What this copy changes:
+
+- **Free multi-provider ensemble.** Each question gets three predictions, each from a different provider's free tier (Gemini, Groq, OpenRouter `:free`), and the template takes their median. Every provider has a fallback chain and its own minimum gap between calls. Members whose API key is missing are skipped. See `build_ensemble()` in `main.py`.
+- **News research.** Tavily news search, plus Google Search grounding through Gemini 2.5 when the account has access.
+- **Fall 2026 tournament id (33121) set explicitly.** The locked forecasting-tools 0.2.92 still points at the summer tournament (see Metaculus/metac-bot-template#119).
+- **Both tournaments run in one event loop,** so the class-level semaphore is not reused across loops.
+- `probe_free_models.yaml` checks which free providers answer. `tests_local/test_ensemble.py` checks the ensemble offline.
+
+---
+
 # Simple Metaculus forecasting bot
 This repository contains a simple bot meant to get you started with creating your own bot for the AI Forecasting Tournament. Go to https://www.metaculus.com/futureeval/participate/ for more info and tournament rules (and then go to the  "Getting Started" section of our [resources](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#want-to-join-the-ai-forecasting-benchmark) page).
 

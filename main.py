@@ -1,10 +1,14 @@
 import argparse
 import asyncio
 import logging
+import os
+import re
+import time
 from datetime import datetime, timezone
 from typing import Literal
 
 import dotenv
+import httpx
 
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
@@ -43,6 +47,88 @@ from forecasting_tools import (
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
+
+
+################################ FREE MULTI-PROVIDER ENSEMBLE ################################
+# Each prediction of a question is made by a different "member", and the template's
+# aggregation takes the median of the predictions. A member is a fallback chain of
+# models, and each provider has its own free quota, so adding a provider key adds
+# capacity as well as a second opinion. Members whose key is missing are skipped.
+
+NEMOTRON_ULTRA = "nvidia/nemotron-3-ultra-550b-a55b:free"
+NEMOTRON_SUPER = "nvidia/nemotron-3-super-120b-a12b:free"
+DOTS = "dots-studio/dots-3-note-preview:free"
+
+# Minimum spacing between calls to one provider. Groq's free tier allows about
+# 8K tokens/minute, which one forecast call nearly fills.
+_MIN_SECONDS_BETWEEN_CALLS = {"groq": 62.0, "gemini": 13.0, "openrouter": 4.0}
+
+
+def _gemini(model: str) -> GeneralLlm:
+    # litellm advises temperature 1 for Gemini 3: lower values can loop.
+    return GeneralLlm(model=f"gemini/{model}", temperature=1, timeout=150, allowed_tries=2)
+
+
+def _groq(model: str) -> GeneralLlm:
+    return GeneralLlm(
+        model=f"groq/{model}",
+        temperature=1,
+        timeout=150,
+        allowed_tries=2,
+        max_tokens=4000,
+        reasoning_effort="low",
+    )
+
+
+def _openrouter_free(primary: str, *fallbacks: str) -> GeneralLlm:
+    # Free models get saturated upstream (probe of 2026-10-15: Gemma 4 and Laguna
+    # answered 429), so OpenRouter is given a list to fall back through.
+    return GeneralLlm(
+        model=f"openrouter/{primary}",
+        temperature=0.3,
+        timeout=180,
+        allowed_tries=2,
+        extra_body={"models": [primary, *fallbacks]},
+    )
+
+
+def build_ensemble() -> list[list[GeneralLlm]]:
+    members: list[list[GeneralLlm]] = []
+    if os.getenv("GEMINI_API_KEY"):
+        members.append([_gemini("gemini-3.8-flash"), _gemini("gemini-3.6-flash")])
+    if os.getenv("GROQ_API_KEY"):
+        groq_chain = [_groq("openai/gpt-oss-120b")]
+        if os.getenv("GEMINI_API_KEY"):
+            groq_chain.append(_gemini("gemini-3.5-flash-lite"))
+        members.append(groq_chain)
+    if os.getenv("OPENROUTER_API_KEY"):
+        members.append([_openrouter_free(NEMOTRON_ULTRA, NEMOTRON_SUPER, DOTS)])
+    return members
+
+
+def build_parser_llm() -> GeneralLlm:
+    if os.getenv("GEMINI_API_KEY"):
+        return _gemini("gemini-3.5-flash-lite")
+    return _openrouter_free(NEMOTRON_SUPER, NEMOTRON_ULTRA, DOTS)
+
+
+class _Throttle:
+    """Serialises calls to one provider and keeps a minimum gap between them."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self.lock = asyncio.Lock()
+        self.last = 0.0
+
+    async def __aenter__(self) -> None:
+        await self.lock.acquire()
+        wait = self.last + self.seconds - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+    async def __aexit__(self, *exc_info) -> None:
+        self.last = time.monotonic()
+        self.lock.release()
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -124,11 +210,91 @@ class FallTemplateBot2026(ForecastBot):
         1  # Set this to whatever works for your search-provider/ai-model rate limits
     )
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
-    _structure_output_validation_samples = 2
+    # One parsing sample: a second one doubled the calls for little gain.
+    _structure_output_validation_samples = 1
+
+    # Set from build_ensemble() in __main__.
+    _ensemble: list[list[GeneralLlm]] = []
+    _member_calls: dict[str, int] = {}
+    _throttles: dict[tuple[int, str], _Throttle] = {}
+    _grounding_ok = True
+
+    ##################################### ENSEMBLE #####################################
+
+    def _throttle_for(self, model_name: str) -> _Throttle:
+        provider = model_name.split("/", 1)[0]
+        key = (id(asyncio.get_running_loop()), provider)
+        if key not in self._throttles:
+            self._throttles[key] = _Throttle(_MIN_SECONDS_BETWEEN_CALLS.get(provider, 2.0))
+        return self._throttles[key]
+
+    async def _invoke_member(self, question: MetaculusQuestion, prompt: str) -> str:
+        """Ask the next ensemble member about this question, walking its fallback chain."""
+        if not self._ensemble:
+            return await self.get_llm("default", "llm").invoke(prompt)
+        calls = self._member_calls.get(question.page_url, 0)
+        self._member_calls[question.page_url] = calls + 1
+        member = self._ensemble[calls % len(self._ensemble)]
+        errors = []
+        for llm in member:
+            try:
+                async with self._throttle_for(llm.model):
+                    text = await llm.invoke(prompt)
+                return f"{text}\n\n(Model: {llm.model})"
+            except Exception as error:
+                errors.append(f"{llm.model}: {error!r}"[:300])
+                logger.warning(f"Ensemble model failed, trying the next one: {errors[-1]}")
+        raise RuntimeError("Every model in this ensemble member failed: " + " | ".join(errors))
 
     ##################################### RESEARCH #####################################
 
+    async def _tavily_news(self, question: MetaculusQuestion) -> str:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                "https://api.tavily.com/search",
+                headers={"Authorization": f"Bearer {os.environ['TAVILY_API_KEY']}"},
+                json={
+                    "query": question.question_text[:380],
+                    "topic": "news",
+                    "time_range": "month",
+                    "search_depth": "basic",
+                    "max_results": 8,
+                },
+            )
+            response.raise_for_status()
+        lines = [
+            f"- {item.get('published_date', 'undated')} | {item.get('title', '')}: "
+            f"{item.get('content', '')[:600]} ({item.get('url', '')})"
+            for item in response.json().get("results", [])
+        ]
+        return "## Recent news (Tavily)\n" + "\n".join(lines) if lines else ""
+
+    async def _google_grounded_research(self, question: MetaculusQuestion) -> str:
+        # Google Search grounding is free only on Gemini 2.5, which Google limited on
+        # 2026-09-18 to accounts that were already using it. Tried once per run.
+        model = "gemini/gemini-2.5-flash"
+        llm = GeneralLlm.grounded_model(model)
+        text = await llm.invoke(self._get_research_prompt(question, model))
+        return "## Google Search (Gemini 2.5 Flash)\n" + text
+
     async def run_research(self, question: MetaculusQuestion) -> str:
+        if os.getenv("TAVILY_API_KEY") or os.getenv("GEMINI_API_KEY"):
+            parts = []
+            if os.getenv("TAVILY_API_KEY"):
+                try:
+                    parts.append(await self._tavily_news(question))
+                except Exception as error:
+                    logger.warning(f"Tavily research failed: {error!r}")
+            if os.getenv("GEMINI_API_KEY") and type(self)._grounding_ok:
+                try:
+                    parts.append(await self._google_grounded_research(question))
+                except Exception as error:
+                    type(self)._grounding_ok = False
+                    logger.warning(f"Google grounding unavailable, turning it off: {error!r}")
+            # Capped so a forecast prompt still fits Groq's ~8K tokens/minute.
+            research = "\n\n".join(part for part in parts if part)[:9000]
+            logger.info(f"Found Research for URL {question.page_url}:\n{research}")
+            return research
         async with self._concurrency_limiter:
             research = ""
             researcher = self.get_llm("researcher")
@@ -235,7 +401,7 @@ class FallTemplateBot2026(ForecastBot):
         question: BinaryQuestion,
         prompt: str,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._invoke_member(question, prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -317,7 +483,7 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._invoke_member(question, prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
@@ -400,7 +566,7 @@ class FallTemplateBot2026(ForecastBot):
         question: NumericQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._invoke_member(question, prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -496,7 +662,7 @@ class FallTemplateBot2026(ForecastBot):
         question: DateQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._invoke_member(question, prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -704,28 +870,21 @@ if __name__ == "__main__":
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Configure the bot. Pinned to OpenRouter's free (`:free`) models, which
-    # are capped at 50 requests/day and 20/minute per account. Each question
-    # costs 2 calls per prediction (forecast + parse), so 2 predictions keep it
-    # near 12 questions/day. Research and its summary are off: without a search
-    # API key an LLM-only research pass costs calls but adds no fresh information.
-    # Free models get saturated upstream (probe of 2026-10-15: both Gemma 4 and
-    # Laguna returned 429), so each role carries an OpenRouter fallback list.
-    def free_llm(primary: str, *fallbacks: str) -> GeneralLlm:
-        return GeneralLlm(
-            model=f"openrouter/{primary}",
-            temperature=0.3,
-            timeout=180,
-            allowed_tries=2,
-            extra_body={"models": [primary, *fallbacks]},
-        )
-
-    nemotron_ultra = "nvidia/nemotron-3-ultra-550b-a55b:free"
-    nemotron_super = "nvidia/nemotron-3-super-120b-a12b:free"
-    dots = "dots-studio/dots-3-note-preview:free"
+    # Configure the bot. Three predictions per question, each from the next
+    # ensemble member (Gemini, Groq, OpenRouter: whichever keys are set), and the
+    # template takes their median. Each prediction costs 1 forecast call plus 1
+    # parse call. News comes from Tavily and, where the Google account still has
+    # Gemini 2.5, from Google Search; the research summary is off.
+    ensemble = build_ensemble()
+    parser_llm = build_parser_llm()
+    print(
+        "🧠  Ensemble members: "
+        + " | ".join(" → ".join(llm.model for llm in member) for member in ensemble)
+        + f"\n    Parser: {parser_llm.model}\n"
+    )
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
-        predictions_per_research_report=2,
+        predictions_per_research_report=3,
         use_research_summary_to_forecast=False,
         enable_summarize_research=False,
         publish_reports_to_metaculus=publish_to_metaculus,
@@ -733,12 +892,13 @@ if __name__ == "__main__":
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
         llms={
-            "default": free_llm(nemotron_ultra, nemotron_super, dots),
-            "summarizer": free_llm(nemotron_super, nemotron_ultra, dots),
+            "default": ensemble[0][0] if ensemble else parser_llm,
+            "summarizer": parser_llm,
             "researcher": "no_research",
-            "parser": free_llm(nemotron_super, nemotron_ultra, dots),
+            "parser": parser_llm,
         },
     )
+    template_bot._ensemble = ensemble
 
     # Per-mode tournament URL shown in the summary banner footer. These
     # piggyback on the forecasting_tools SDK constants and need updating
@@ -759,17 +919,19 @@ if __name__ == "__main__":
         # so the fall one is named explicitly. Drop this once the lock moves to
         # 0.3.x, where the constant is FE_FALL_2026_ID = 33121.
         fall_futureeval_2026_id = 33121
-        seasonal_tournament_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
+
+        # Both tournaments in one event loop: the class-level Semaphore binds to
+        # the first loop, and a second asyncio.run would fail on contention.
+        async def forecast_on_both() -> list:
+            seasonal_reports = await template_bot.forecast_on_tournament(
                 fall_futureeval_2026_id, return_exceptions=True
             )
-        )
-        minibench_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
+            minibench_reports = await template_bot.forecast_on_tournament(
                 client.CURRENT_MINIBENCH_ID, return_exceptions=True
             )
-        )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
+            return seasonal_reports + minibench_reports
+
+        forecast_reports = asyncio.run(forecast_on_both())
     elif run_mode == "metaculus_cup":
         # The Metaculus Cup may be uninitialized near the start of a season
         # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
