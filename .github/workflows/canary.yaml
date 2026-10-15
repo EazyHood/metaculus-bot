@@ -1,0 +1,14 @@
+name: Schedule canary
+
+# Diagnostic only: proves whether GitHub fires scheduled workflows in this repo.
+# Delete once the tournament schedule is confirmed to run.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - run: date -u
