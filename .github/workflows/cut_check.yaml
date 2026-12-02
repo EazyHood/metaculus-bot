@@ -1,0 +1,36 @@
+name: Cut criterion
+
+# Once a week: if the bot was below the median in two MiniBench rounds in a row,
+# disable the forecasting chain and open an issue with the numbers.
+# The rule is written out in cut_check.py. Running it by hand only reports.
+
+on:
+  schedule:
+    - cron: "30 12 * * 3"
+  workflow_dispatch:
+    inputs:
+      enforce:
+        description: "On 'stop', disable the chain and open an issue"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+  issues: write
+
+jobs:
+  cut_check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Measure the last MiniBench rounds
+        run: python cut_check.py ${{ (github.event_name == 'schedule' || inputs.enforce) && '--enforce' || '' }}
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          GH_TOKEN: ${{ github.token }}

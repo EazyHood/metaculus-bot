@@ -1,0 +1,42 @@
+name: Offline tests
+
+# Runs the whole bot against local stand-ins for Metaculus, Tavily, Google News and
+# the models. No secret is used and nothing is published.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "tests_local/**"
+      - ".github/workflows/tests.yaml"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          version: "0.13.1"
+      - name: Install dependencies
+        run: uv sync --locked
+      - name: Roster, fallback chain and research helpers
+        run: uv run python tests_local/test_ensemble.py
+      - name: The whole bot, start to finish
+        run: uv run python tests_local/test_end_to_end.py
+      - name: Cut criterion
+        run: uv run python tests_local/test_cut_check.py

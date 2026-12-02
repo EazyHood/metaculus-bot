@@ -1,14 +1,64 @@
 # Metaculus FutureEval bot (EazyHood)
 
-Based on [Metaculus/metac-bot-template](https://github.com/Metaculus/metac-bot-template). What this copy changes:
+A bot for the [FutureEval bot tournaments](https://www.metaculus.com/futureeval/participate/) that costs nothing to run. It is built on [Metaculus/metac-bot-template](https://github.com/Metaculus/metac-bot-template) and keeps the template's forecasting prompts unchanged. No human reads or edits a forecast: questions are picked up, researched, forecast and published by the workflows in this repository.
 
-- **Free multi-provider ensemble.** Each question gets three predictions, each from a different provider's free tier (Gemini, Groq, OpenRouter `:free`), and the template takes their median. Every provider has a fallback chain and its own minimum gap between calls. Members whose API key is missing are skipped. See `build_ensemble()` in `main.py`.
-- **News research.** Tavily news search, plus Google Search grounding through Gemini 2.5 when the account has access.
-- **Fall 2026 tournament id (33121) set explicitly.** The locked forecasting-tools 0.2.92 still points at the summer tournament (see Metaculus/metac-bot-template#119).
-- **Both tournaments run in one event loop,** so the class-level semaphore is not reused across loops.
-- `probe_free_models.yaml` checks which free providers answer. `tests_local/test_ensemble.py` checks the ensemble offline.
+## What this copy changes
+
+**Who forecasts.** Each question gets three predictions and the template takes their median. The predictions come from two Gemini models on Google's free tier, `gemini-4-hydrogen` and `gemini-3.8-flash`, which take turns as the primary model, with `gemini-3.6-flash` as the last fallback. A model that answers with a rate limit twice is left alone for the rest of the run.
+
+Other free models do not forecast. On the Fall 2026 leaderboard of 2026-12-02 (81 scored questions), Metaculus's own same-prompt bots scored, per question: Gemini 3.8 Flash -3.1, Nemotron 3 Ultra -12.6, GPT-OSS 120B -16.4, and the bot that always answers the uniform distribution -17.3. A missed question scores 0, so when no Gemini model answers, the bot publishes nothing and tries again on the next run. Groq and OpenRouter keys, if present, are used only to turn an answer into numbers.
+
+**Research.** One pass per question with [Tavily](https://tavily.com): news of the last month, general web results, and the pages that the question itself links to (often the page that decides the answer). Without a Tavily key, or when Tavily fails, the bot falls back to Google News headlines.
+
+**When it runs.** Tournament questions open at random hours and stay open for 3 hours. GitHub's `schedule` trigger was not reliable enough here: with a 20-minute cron this repository got between 1 and 8 runs a day. So `run_bot_on_tournament.yaml` chains itself: each run forecasts, waits 25 minutes on an environment wait timer (no runner is held while it waits) and starts the next run. `chain_watchdog.yaml` restarts the chain if a link is lost.
+
+**Which tournaments.** MiniBench, and the seasonal tournament that is open today, which the bot finds in the Metaculus API, so a new season needs no code change. A question that already has a forecast is skipped: the bot tournaments ask for one forecast per question.
+
+**Cut criterion.** `cut_check.py` runs once a week. If the bot is below the median in two MiniBench rounds in a row, it disables the chain and opens an issue with the numbers.
+
+## Setup
+
+Repository secrets (`Settings → Secrets and variables → Actions`):
+
+| Secret | Needed | What for |
+| --- | --- | --- |
+| `METACULUS_TOKEN` | yes | The token of the **bot** account ([My Forecasting Bots](https://www.metaculus.com/accounts/settings/bots/)). A personal account's token is refused. |
+| `GEMINI_API_KEY` | yes | The forecasts. Free, no card: [Google AI Studio](https://aistudio.google.com/apikey). |
+| `TAVILY_API_KEY` | recommended | The research. Free plan, 1,000 credits a month; the bot spends up to 3 per question. |
+| `OPENROUTER_API_KEY`, `GROQ_API_KEY` | optional | Spare models to parse answers if the small Gemini models are unavailable. |
+
+The chain also needs an environment named `chain-timer` with a 25-minute wait timer (`Settings → Environments`).
+
+Optional repository variables: `FORECAST_MODELS` (comma-separated litellm model names; the first two take turns and the rest are fallbacks), `PREDICTIONS_PER_QUESTION` (default 3) and `TOURNAMENT_IDS` (replaces the tournament list).
+
+## Workflows
+
+| Workflow | Trigger | What it does |
+| --- | --- | --- |
+| `run_bot_on_tournament.yaml` | chains itself | Forecasts on the open seasonal tournament and MiniBench. |
+| `chain_watchdog.yaml` | schedule | Restarts the chain if it stopped and keeps the scheduled workflows enabled. |
+| `test_bot.yaml` | by hand | Forecasts on the unscored [bot testing area](https://www.metaculus.com/tournament/bot-testing-area/). The place to try a change. |
+| `probe_providers.yaml` | by hand | Checks that every service can be reached and that each stored key works. |
+| `cut_check.yaml` | weekly | Applies the cut criterion. |
+| `tests.yaml` | on push | Runs the whole bot against local stand-ins. No secret is used. |
+| `review_bot.yaml` | by hand | Scores the forecasts that have resolved. |
+
+To stop the bot: `Actions → Forecast on new AI tournament questions → ... → Disable workflow`.
+
+## Tests
+
+```bash
+uv sync --locked
+uv run python tests_local/test_ensemble.py
+uv run python tests_local/test_end_to_end.py
+uv run python tests_local/test_cut_check.py
+```
+
+`test_end_to_end.py` runs `main.py` from start to finish, in every mode, against a local stand-in for the Metaculus API, Tavily and Google News, with the models replaced where the library would call a provider. It needs no key and fails if anything tries to leave the machine.
 
 ---
+
+The rest of this file is the README of the template this bot is built on.
 
 # Simple Metaculus forecasting bot
 This repository contains a simple bot meant to get you started with creating your own bot for the AI Forecasting Tournament. Go to https://www.metaculus.com/futureeval/participate/ for more info and tournament rules (and then go to the  "Getting Started" section of our [resources](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#want-to-join-the-ai-forecasting-benchmark) page).
@@ -67,12 +117,12 @@ The runner checks out your branch and uses the repo's existing secrets — those
 Instructions for getting your METACULUS_TOKEN, OPENROUTER_API_KEY, or optional search provider API keys (AskNews, Exa, Perplexity, etc) are listed on the "Getting Started" section of the [resources](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#want-to-join-the-ai-forecasting-benchmark) page.
 
 ## Changing the Github automation
-To run a different script under the same workflows, edit the `poetry run python main.py` line in the appropriate file under `.github/workflows/` and replace `main.py` with your script. The workflows that exist:
+To run a different script under the same workflows, edit the `uv run python main.py` line in the appropriate file under `.github/workflows/` and replace `main.py` with your script. The workflows that exist:
 - `test_bot.yaml` — manual-trigger smoke test against the bot-testing-area tournament.
 - `run_bot_on_tournament.yaml` — every 20 min on the live AIB tournament + MiniBench.
 - `run_bot_on_metaculus_cup.yaml` — every 2 days on the Metaculus Cup.
 
-**To run `main_with_no_framework.py` via GitHub Actions instead of `main.py`:** open the workflow file you want and change `poetry run python main.py` to `poetry run python main_with_no_framework.py`. That's the only change required.
+**To run `main_with_no_framework.py` via GitHub Actions instead of `main.py`:** open the workflow file you want and change `uv run python main.py` to `uv run python main_with_no_framework.py`. That's the only change required.
 
 ## Editing in GitHub UI
 Remember that you can edit a bot non locally by clicking on a file in Github, and then clicking the 'Edit this file' button. Whether you develop locally or not, when making edits, attempt to do things that you think others have not tried, as this will help further innovation in the field more than doing something that has already been done. Feel free to ask about what has or has not been tried in the Discord, see [other bot's self-descriptions](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#what-are-other-bots-doing), or read bot's [open source code](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#open-source-bots). Remember you don't have to build on this template at all — forking one of the higher-ranked [open source bots](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#open-source-bots) is a perfectly good way to start.
@@ -87,27 +137,22 @@ cd metac-bot-template
 ```
 If you've already forked the repo, replace the URL with your fork's URL (copy it from your fork's page in the browser).
 
-### 2. Install Python 3.11+ and Poetry
-You need:
-- **Python 3.11 or newer** — get it from [python.org](https://www.python.org/downloads/) (or your OS package manager / `pyenv` / whatever you prefer).
-- **Poetry** — see Poetry's [install docs](https://python-poetry.org/docs/#installation). The `pipx install poetry` route works on macOS, Linux, and Windows.
+### 2. Install uv
+This project uses [uv](https://docs.astral.sh/uv/) to manage Python and dependencies. Install it with uv's [install docs](https://docs.astral.sh/uv/getting-started/installation/) (works on macOS, Linux, and Windows).
 
-Confirm both are on your `PATH`:
+Confirm it is on your `PATH`:
 ```bash
-python --version    # 3.11.x or higher
-poetry --version
+uv --version
 ```
 
-(Optional, recommended) Keep the virtualenv inside the project directory so your editor picks it up automatically:
-```bash
-poetry config virtualenvs.in-project true
-```
+You don't need to install Python separately: if you don't have Python 3.11, 3.12 or 3.13, uv downloads one in the next step. Python 3.14 isn't supported yet because `forecasting-tools` relies on `nest_asyncio`, which breaks on 3.14.
 
 ### 3. Install dependencies
 From inside the cloned repository:
 ```bash
-poetry install
+uv sync
 ```
+This creates a virtualenv in `.venv` inside the project, so most editors pick it up automatically.
 
 ### 4. Set your API keys
 Copy the template and fill in your real keys:
@@ -119,23 +164,23 @@ Then open `.env` in any text editor and replace each `REPLACE_ME` with your real
 ### 5. Run the bot
 **First run — smoke-test against the [bot-testing-area tournament](https://www.metaculus.com/tournament/bot-testing-area/):**
 ```bash
-poetry run python main.py --mode test_questions
+uv run python main.py --mode test_questions
 ```
 You'll see a one-line startup banner, forecasting progress logs, then a `🎉 Bot submitted N forecast(s)` banner with direct links to each forecast on Metaculus. To see the bot's forecast on those pages, [switch to your bot account](#seeing-your-bots-forecasts).
 
 **Forecast on live AIB tournament + MiniBench:**
 ```bash
-poetry run python main.py --mode tournament
+uv run python main.py --mode tournament
 ```
 
 **Forecast on the Metaculus Cup:**
 ```bash
-poetry run python main.py --mode metaculus_cup
+uv run python main.py --mode metaculus_cup
 ```
 
 **Run the no-framework reference implementation instead:**
 ```bash
-poetry run python main_with_no_framework.py
+uv run python main_with_no_framework.py
 ```
 This file has no `--mode` flag; it's controlled by the constants at the top of the file (`SUBMIT_PREDICTION`, `USE_EXAMPLE_QUESTIONS`, `TOURNAMENT_ID`, etc.). Flip `USE_EXAMPLE_QUESTIONS = True` to point it at the bot-testing-area tournament instead of the live AIB.
 
@@ -150,8 +195,7 @@ Once your questions start resolving, the community-member-maintained optional
 helps to diagnose any reasoning errors.
 
 ```bash
-poetry install --with integrations
-poetry run bot-review review --resolved-since 30
+uv run --group integrations bot-review review --resolved-since 30
 ```
 
 A weekly workflow and a Claude Code skill come with it. See the

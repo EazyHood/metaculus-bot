@@ -1,61 +1,119 @@
 name: Forecast on new AI tournament questions
 
+# Tournament questions open at random hours and stay open for 3 hours, so the bot
+# has to look every half hour, day and night. GitHub's `schedule` cannot do that
+# here: with a 20-minute cron this repository got 1 to 8 runs a day (72 expected).
+#
+# So the workflow chains itself. Each run forecasts, waits 25 minutes on an
+# environment timer (no runner is held while it waits) and then starts the next
+# run. `chain_watchdog.yaml` restarts the chain if a link is ever lost.
+#
+# To stop the bot: Actions -> this workflow -> "..." -> Disable workflow.
+
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "7,27,47 * * * *" # every 20 min, offset off the hour. Make sure to skip already-forecasted questions!
+    inputs:
+      chain:
+        description: "Start the next run 25 minutes after this one"
+        type: boolean
+        default: true
 
-# Add concurrency group to prevent parallel runs
+# One run at a time. A run stays in progress while its last job waits on the timer,
+# so a run started meanwhile queues behind it and only the newest queued run is
+# kept. The chain cannot fork into two.
 concurrency:
-  group: ${{ github.workflow }}
+  group: tournament-chain
   cancel-in-progress: false
 
+permissions:
+  contents: read
 
-# Daily job to run the simple forecast bot
 jobs:
   forecast_job:
-    runs-on: ubuntu-latest # determines the machine that will run the job - keep as is
-    steps: # sets up the steps that will be run in order
-      # setup repository with all necessary dependencies - keep as is
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Check that the bot has its token
+        id: ready
+        run: |
+          # Until the secrets are stored, finish in seconds instead of installing.
+          if [ -z "$METACULUS_TOKEN" ]; then
+            echo "METACULUS_TOKEN is not set yet; skipping this run." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
       - name: Check out repository
+        if: steps.ready.outputs.ok == 'true'
         uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        if: steps.ready.outputs.ok == 'true'
         with:
           python-version: "3.11"
-      - name: Install poetry
-        uses: snok/install-poetry@v1
+      - name: Install uv
+        if: steps.ready.outputs.ok == 'true'
+        uses: astral-sh/setup-uv@v10.3.0
         with:
-          virtualenvs-create: true
-          virtualenvs-in-project: true
-          installer-parallel: true
-      # Adding the below will make the workflow faster, but will mean you don't automatically get updates from forecasting-tools and other packages
-      # - name: Load cached venv
-      #   id: cached-poetry-dependencies
-      #   uses: actions/cache@v4
-      #   with:
-      #     path: .venv
-      #     key: venv-${{ runner.os }}-${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('**/poetry.lock') }}
+          version: "0.13.1"
       - name: Install dependencies
-        run: poetry install --no-interaction --no-root
+        if: steps.ready.outputs.ok == 'true'
+        run: uv sync --locked
       - name: Run bot
-        run: |
-          # Until the secrets are stored, finish quietly instead of failing every 20 min.
-          if [ -z "$METACULUS_TOKEN" ]; then
-            echo "METACULUS_TOKEN is not set yet; skipping this run."
-            exit 0
-          fi
-          poetry run python main.py
-        # this reads the environment variables from the github repository.
-        # Store under Settings --> Secrets and variables --> Actions
+        if: steps.ready.outputs.ok == 'true'
+        run: uv run python main.py
+        # Secrets: Settings --> Secrets and variables --> Actions.
+        # METACULUS_TOKEN and GEMINI_API_KEY are required. TAVILY_API_KEY adds the
+        # research. The other keys are optional (see README).
         env:
-          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }} # replace this with the name of the variable under which you stored your own Metaculus token
-          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
-          EXA_API_KEY: ${{ secrets.EXA_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
-          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Optional repository variables (Settings --> Secrets and variables -->
+          # Actions --> Variables). Empty means "use the default in main.py".
+          FORECAST_MODELS: ${{ vars.FORECAST_MODELS }}
+          TOURNAMENT_IDS: ${{ vars.TOURNAMENT_IDS }}
+          PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}
+
+  next_link:
+    name: Wait 25 minutes, then start the next run
+    needs: forecast_job
+    # Runs after a failed forecast too. A cancelled run ends the chain.
+    if: ${{ !cancelled() && inputs.chain }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The environment exists for its 25-minute wait timer. `deployment: false`
+    # keeps the timer and creates no deployment record.
+    environment:
+      name: chain-timer
+      deployment: false
+    permissions:
+      actions: write
+    steps:
+      - name: Start the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # If the environment ever loses its wait timer, this job would start at
+          # once and the chain would spin. Refuse to go on in that case: the
+          # watchdog then restarts the chain at its own slow pace.
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
+          waited=$(( ($(date -u +%s) - $(date -u -d "$started" +%s)) / 60 ))
+          if [ "$waited" -lt 20 ]; then
+            echo "This run is $waited minutes old: the chain-timer environment did not hold the 25-minute wait. Not starting the next run." | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
+          for attempt in 1 2 3 4 5; do
+            if gh workflow run run_bot_on_tournament.yaml \
+              --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain=true; then
+              exit 0
+            fi
+            sleep $((attempt * 20))
+          done
+          echo "Could not start the next run. The watchdog will." >&2
+          exit 1
