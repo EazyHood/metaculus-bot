@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -16,12 +17,12 @@ from bot_helpers import (
     print_run_summary_banner,
     print_startup_banner,
     silence_noisy_dependencies,
+    write_job_summary,
 )
 
 silence_noisy_dependencies()
 
 from forecasting_tools import (
-    AskNewsSearcher,
     BinaryQuestion,
     ForecastBot,
     GeneralLlm,
@@ -40,7 +41,6 @@ from forecasting_tools import (
     BinaryPrediction,
     PredictedOptionList,
     ReasonedPrediction,
-    SmartSearcher,
     clean_indents,
     structure_output,
 )
@@ -49,86 +49,205 @@ dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
 
-################################ FREE MULTI-PROVIDER ENSEMBLE ################################
-# Each prediction of a question is made by a different "member", and the template's
-# aggregation takes the median of the predictions. A member is a fallback chain of
-# models, and each provider has its own free quota, so adding a provider key adds
-# capacity as well as a second opinion. Members whose key is missing are skipped.
+################################ WHO FORECASTS ################################
+# Each prediction of a question comes from the next "member", a fallback chain of
+# models, and the template takes the median of the predictions.
+#
+# Only Gemini models forecast. On the Fall 2026 leaderboard of 2026-12-02 (81 scored
+# questions, 788 bots), Metaculus's own same-prompt bots scored, per question:
+# Gemini 3.8 Flash -3.1, Nemotron 3 Ultra -12.6, GPT-OSS 120B -16.4, and the bot that
+# always answers the uniform distribution -17.3. A missed question scores 0, so a
+# forecast from the last two costs more than no forecast. Groq and OpenRouter keys
+# parse answers, and forecast only when ALLOW_WEAK_FORECASTERS=true.
+#
+# FORECAST_MODELS (comma separated litellm names) replaces the roster without a code
+# change. The first two take turns as primary and the rest are fallbacks.
+DEFAULT_FORECAST_MODELS = (
+    "gemini/gemini-4-hydrogen,gemini/gemini-3.8-flash,gemini/gemini-3.6-flash"
+)
+WEAK_FORECAST_MODELS = {
+    "GROQ_API_KEY": "groq/openai/gpt-oss-120b",
+    "OPENROUTER_API_KEY": "openrouter/openrouter/free",
+}
 
-NEMOTRON_ULTRA = "nvidia/nemotron-3-ultra-550b-a55b:free"
-NEMOTRON_SUPER = "nvidia/nemotron-3-super-120b-a12b:free"
-DOTS = "dots-studio/dots-3-note-preview:free"
+# Turning an answer into numbers is easy work: it goes to small models, so it never
+# spends the forecasters' quota. Each entry is (model, key that it needs).
+PARSER_MODELS = [
+    ("gemini/gemini-3.5-flash-lite", "GEMINI_API_KEY"),
+    ("groq/openai/gpt-oss-20b", "GROQ_API_KEY"),
+    ("gemini/gemini-3.1-flash-lite", "GEMINI_API_KEY"),
+    ("openrouter/openrouter/free", "OPENROUTER_API_KEY"),
+]
 
-# Minimum spacing between calls to one provider. Groq's free tier allows about
-# 8K tokens/minute, which one forecast call nearly fills.
-_MIN_SECONDS_BETWEEN_CALLS = {"groq": 62.0, "gemini": 13.0, "openrouter": 4.0}
+_KEY_FOR_PROVIDER = {
+    "gemini": "GEMINI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+}
 
+# Minimum seconds between two calls to one model. Free tiers count requests and
+# tokens per minute for each model, and Groq allows 8K tokens a minute.
+_MIN_SECONDS_BETWEEN_CALLS = {"gemini": 13.0, "groq": 21.0, "openrouter": 4.0}
+_MIN_SECONDS_BY_MODEL = {"groq/openai/gpt-oss-120b": 62.0}
+# After this many rate-limit answers in a row, a model rests until the run ends.
+_RATE_LIMIT_STRIKES = 2
 
-def _gemini(model: str) -> GeneralLlm:
-    # litellm advises temperature 1 for Gemini 3: lower values can loop.
-    return GeneralLlm(model=f"gemini/{model}", temperature=1, timeout=150, allowed_tries=2)
-
-
-def _groq(model: str) -> GeneralLlm:
-    return GeneralLlm(
-        model=f"groq/{model}",
-        temperature=1,
-        timeout=150,
-        allowed_tries=2,
-        max_tokens=4000,
-        reasoning_effort="low",
-    )
-
-
-def _openrouter_free(primary: str, *fallbacks: str) -> GeneralLlm:
-    # Free models get saturated upstream (probe of 2026-10-15: Gemma 4 and Laguna
-    # answered 429), so OpenRouter is given a list to fall back through.
-    return GeneralLlm(
-        model=f"openrouter/{primary}",
-        temperature=0.3,
-        timeout=180,
-        allowed_tries=2,
-        extra_body={"models": [primary, *fallbacks]},
-    )
-
-
-def build_ensemble() -> list[list[GeneralLlm]]:
-    members: list[list[GeneralLlm]] = []
-    if os.getenv("GEMINI_API_KEY"):
-        members.append([_gemini("gemini-3.8-flash"), _gemini("gemini-3.6-flash")])
-    if os.getenv("GROQ_API_KEY"):
-        groq_chain = [_groq("openai/gpt-oss-120b")]
-        if os.getenv("GEMINI_API_KEY"):
-            groq_chain.append(_gemini("gemini-3.5-flash-lite"))
-        members.append(groq_chain)
-    if os.getenv("OPENROUTER_API_KEY"):
-        members.append([_openrouter_free(NEMOTRON_ULTRA, NEMOTRON_SUPER, DOTS)])
-    return members
+_MAX_RESEARCH_CHARS = 20000
+_URL = re.compile(r"https?://[^\s<>\"')\]]+")
+_HEADLINE_STOPWORDS = frozenset(
+    "a an and any are as at be been before between by for from has have how in is it "
+    "its many much of on or than that the their there these this to was were what when "
+    "which who will with would".split()
+)
 
 
-def build_parser_llm() -> GeneralLlm:
-    if os.getenv("GEMINI_API_KEY"):
-        return _gemini("gemini-3.5-flash-lite")
-    return _openrouter_free(NEMOTRON_SUPER, NEMOTRON_ULTRA, DOTS)
+def _llm(model: str) -> GeneralLlm:
+    provider = model.split("/", 1)[0]
+    if provider == "gemini":
+        # litellm advises temperature 1 for Gemini 3 and newer: lower values can loop.
+        return GeneralLlm(model=model, temperature=1, timeout=180, allowed_tries=2)
+    if provider == "groq":
+        return GeneralLlm(
+            model=model,
+            temperature=1,
+            timeout=120,
+            allowed_tries=2,
+            max_tokens=4000,
+            reasoning_effort="low",
+        )
+    return GeneralLlm(model=model, temperature=0.3, timeout=180, allowed_tries=2)
 
 
-class _Throttle:
-    """Serialises calls to one provider and keeps a minimum gap between them."""
+def _has_key(model: str) -> bool:
+    key = _KEY_FOR_PROVIDER.get(model.split("/", 1)[0])
+    return key is None or bool(os.getenv(key))
 
-    def __init__(self, seconds: float) -> None:
-        self.seconds = seconds
-        self.lock = asyncio.Lock()
-        self.last = 0.0
 
-    async def __aenter__(self) -> None:
-        await self.lock.acquire()
-        wait = self.last + self.seconds - time.monotonic()
-        if wait > 0:
-            await asyncio.sleep(wait)
+def _is_rate_limit(error: BaseException) -> bool:
+    text = f"{type(error).__name__} {error}".lower()
+    marks = ("429", "ratelimit", "rate limit", "rate_limit", "resource_exhausted", "quota")
+    return any(mark in text for mark in marks)
 
-    async def __aexit__(self, *exc_info) -> None:
-        self.last = time.monotonic()
-        self.lock.release()
+
+class CallGate:
+    """Spaces the calls to each model and rests a model that keeps answering 429."""
+
+    def __init__(self) -> None:
+        self._locks: dict[tuple[int, str], asyncio.Lock] = {}
+        self._last_call: dict[str, float] = {}
+        self._strikes: dict[str, int] = {}
+
+    def is_resting(self, model: str) -> bool:
+        return self._strikes.get(model, 0) >= _RATE_LIMIT_STRIKES
+
+    def record(self, model: str, error: BaseException | None) -> None:
+        if error is None:
+            self._strikes[model] = 0
+        elif _is_rate_limit(error):
+            self._strikes[model] = self._strikes.get(model, 0) + 1
+
+    async def call(
+        self, llm: GeneralLlm, prompt: str, system_prompt: str | None = None
+    ) -> str:
+        provider = llm.model.split("/", 1)[0]
+        gap = _MIN_SECONDS_BY_MODEL.get(
+            llm.model, _MIN_SECONDS_BETWEEN_CALLS.get(provider, 2.0)
+        )
+        key = (id(asyncio.get_running_loop()), llm.model)
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            wait = self._last_call.get(llm.model, float("-inf")) + gap - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                return await llm.invoke(prompt, system_prompt)
+            finally:
+                self._last_call[llm.model] = time.monotonic()
+
+
+class ChainLlm(GeneralLlm):
+    """A GeneralLlm that walks a fallback chain: the first model that answers wins."""
+
+    def __init__(self, chain: list[GeneralLlm], gate: CallGate) -> None:
+        super().__init__(model=chain[0].model, allowed_tries=1)
+        self.chain = chain
+        self.gate = gate
+
+    async def invoke(self, prompt, system_prompt: str | None = None) -> str:
+        text, _ = await self.invoke_and_name_model(prompt, system_prompt)
+        return text
+
+    async def invoke_and_name_model(
+        self, prompt, system_prompt: str | None = None
+    ) -> tuple[str, str]:
+        errors = []
+        for llm in self.chain:
+            if self.gate.is_resting(llm.model):
+                errors.append(f"{llm.model}: resting after repeated rate limits")
+                continue
+            try:
+                text = await self.gate.call(llm, prompt, system_prompt)
+            except Exception as error:
+                self.gate.record(llm.model, error)
+                errors.append(f"{llm.model}: {error!r}"[:300])
+                logger.warning(f"Model failed, trying the next one: {errors[-1]}")
+                continue
+            self.gate.record(llm.model, None)
+            return text, llm.model
+        raise RuntimeError("Every model in the chain failed: " + " | ".join(errors))
+
+    def to_dict(self) -> dict:
+        return {"chain": [llm.model for llm in self.chain]}
+
+
+def build_forecasters(gate: CallGate) -> list[ChainLlm]:
+    roster = os.getenv("FORECAST_MODELS") or DEFAULT_FORECAST_MODELS
+    usable = [name.strip() for name in roster.split(",") if name.strip()]
+    usable = [name for name in usable if _has_key(name)]
+    if os.getenv("ALLOW_WEAK_FORECASTERS", "").lower() == "true":
+        usable += [
+            name
+            for key, name in WEAK_FORECAST_MODELS.items()
+            if os.getenv(key) and name not in usable
+        ]
+    primaries, fallbacks = usable[:2], usable[2:]
+    return [
+        ChainLlm(
+            [_llm(name) for name in primaries[turn:] + primaries[:turn] + fallbacks],
+            gate,
+        )
+        for turn in range(len(primaries))
+    ]
+
+
+def build_parser(gate: CallGate) -> ChainLlm | None:
+    chain = [_llm(name) for name, key in PARSER_MODELS if os.getenv(key)]
+    return ChainLlm(chain, gate) if chain else None
+
+
+def _source_urls(question: MetaculusQuestion) -> list[str]:
+    """Links the question itself names, resolution criteria first: often the page
+    that will decide the answer."""
+    urls: list[str] = []
+    for text in (
+        question.resolution_criteria,
+        question.fine_print,
+        question.background_info,
+    ):
+        for url in _URL.findall(text or ""):
+            url = url.rstrip(".,;:!?*_")
+            if "metaculus.com" not in url and url not in urls:
+                urls.append(url)
+    return urls[:3]
+
+
+def _headline_query(text: str) -> str:
+    """Google News answers short keyword queries, not whole questions."""
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'.\-]*", text)
+    kept = [word for word in words if word.lower() not in _HEADLINE_STOPWORDS]
+    return " ".join(kept[:9])
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -206,153 +325,140 @@ class FallTemplateBot2026(ForecastBot):
     Additionally OpenRouter has large rate limits immediately on account creation
     """
 
-    _max_concurrent_questions = (
-        1  # Set this to whatever works for your search-provider/ai-model rate limits
-    )
-    _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
     # One parsing sample: a second one doubled the calls for little gain.
     _structure_output_validation_samples = 1
 
-    # Set from build_ensemble() in __main__.
-    _ensemble: list[list[GeneralLlm]] = []
+    # Set in main(): the forecasting members, in the order they take turns.
+    _members: list[ChainLlm] = []
     _member_calls: dict[str, int] = {}
-    _throttles: dict[tuple[int, str], _Throttle] = {}
-    _grounding_ok = True
+    _research_cache: dict[str, str] = {}
 
     ##################################### ENSEMBLE #####################################
 
-    def _throttle_for(self, model_name: str) -> _Throttle:
-        provider = model_name.split("/", 1)[0]
-        key = (id(asyncio.get_running_loop()), provider)
-        if key not in self._throttles:
-            self._throttles[key] = _Throttle(_MIN_SECONDS_BETWEEN_CALLS.get(provider, 2.0))
-        return self._throttles[key]
-
     async def _invoke_member(self, question: MetaculusQuestion, prompt: str) -> str:
-        """Ask the next ensemble member about this question, walking its fallback chain."""
-        if not self._ensemble:
-            return await self.get_llm("default", "llm").invoke(prompt)
-        calls = self._member_calls.get(question.page_url, 0)
-        self._member_calls[question.page_url] = calls + 1
-        member = self._ensemble[calls % len(self._ensemble)]
-        errors = []
-        for llm in member:
-            try:
-                async with self._throttle_for(llm.model):
-                    text = await llm.invoke(prompt)
-                return f"{text}\n\n(Model: {llm.model})"
-            except Exception as error:
-                errors.append(f"{llm.model}: {error!r}"[:300])
-                logger.warning(f"Ensemble model failed, trying the next one: {errors[-1]}")
-        raise RuntimeError("Every model in this ensemble member failed: " + " | ".join(errors))
+        """Ask the next member about this question. The text names the model that answered."""
+        if not self._members:
+            raise RuntimeError("No forecasting model is configured.")
+        # Sub-questions of a group share the page, so the turn is kept per question.
+        turn_key = f"{question.page_url}#{getattr(question, 'id_of_question', None)}"
+        calls = self._member_calls.get(turn_key, 0)
+        self._member_calls[turn_key] = calls + 1
+        member = self._members[calls % len(self._members)]
+        text, model = await member.invoke_and_name_model(prompt)
+        return f"{text}\n\n(Model: {model})"
 
     ##################################### RESEARCH #####################################
 
-    async def _tavily_news(self, question: MetaculusQuestion) -> str:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                "https://api.tavily.com/search",
-                headers={"Authorization": f"Bearer {os.environ['TAVILY_API_KEY']}"},
-                json={
-                    "query": question.question_text[:380],
-                    "topic": "news",
-                    "time_range": "month",
-                    "search_depth": "basic",
-                    "max_results": 8,
-                },
-            )
-            response.raise_for_status()
-        lines = [
-            f"- {item.get('published_date', 'undated')} | {item.get('title', '')}: "
-            f"{item.get('content', '')[:600]} ({item.get('url', '')})"
-            for item in response.json().get("results", [])
-        ]
-        return "## Recent news (Tavily)\n" + "\n".join(lines) if lines else ""
-
-    async def _google_grounded_research(self, question: MetaculusQuestion) -> str:
-        # Google Search grounding is free only on Gemini 2.5, which Google limited on
-        # 2026-09-18 to accounts that were already using it. Tried once per run.
-        model = "gemini/gemini-2.5-flash"
-        llm = GeneralLlm.grounded_model(model)
-        text = await llm.invoke(self._get_research_prompt(question, model))
-        return "## Google Search (Gemini 2.5 Flash)\n" + text
-
     async def run_research(self, question: MetaculusQuestion) -> str:
-        if os.getenv("TAVILY_API_KEY") or os.getenv("GEMINI_API_KEY"):
-            parts = []
+        """News of the last month, general web results and the pages the question
+        names, all from Tavily. Without Tavily, or when its news search fails, Google
+        News headlines. Every step is optional: a failure leaves that section out."""
+        query = (question.question_text or "")[:380]
+        cache_key = f"{query}|{question.resolution_criteria}"
+        if cache_key in self._research_cache:
+            return self._research_cache[cache_key]
+        sections: list[str] = []
+        async with httpx.AsyncClient(timeout=40, follow_redirects=True) as client:
             if os.getenv("TAVILY_API_KEY"):
-                try:
-                    parts.append(await self._tavily_news(question))
-                except Exception as error:
-                    logger.warning(f"Tavily research failed: {error!r}")
-            if os.getenv("GEMINI_API_KEY") and type(self)._grounding_ok:
-                try:
-                    parts.append(await self._google_grounded_research(question))
-                except Exception as error:
-                    type(self)._grounding_ok = False
-                    logger.warning(f"Google grounding unavailable, turning it off: {error!r}")
-            # Capped so a forecast prompt still fits Groq's ~8K tokens/minute.
-            research = "\n\n".join(part for part in parts if part)[:9000]
-            logger.info(f"Found Research for URL {question.page_url}:\n{research}")
-            return research
-        async with self._concurrency_limiter:
-            research = ""
-            researcher = self.get_llm("researcher")
-
-            prompt = self._get_research_prompt(question, researcher)
-
-            if isinstance(researcher, GeneralLlm):
-                research = await researcher.invoke(prompt)
-            elif (
-                researcher == "asknews/news-summaries"
-                or researcher == "asknews/deep-research/low-depth"
-                or researcher == "asknews/deep-research/medium-depth"
-                or researcher == "asknews/deep-research/high-depth"
-            ):
-                research = await AskNewsSearcher().call_preconfigured_version(
-                    researcher, prompt
+                steps = await asyncio.gather(
+                    self._tavily_search(client, query, news=True),
+                    self._tavily_search(client, query, news=False),
+                    self._tavily_sources(client, question, query),
+                    return_exceptions=True,
                 )
-            elif researcher.startswith("smart-searcher"):
-                model_name = researcher.removeprefix("smart-searcher/")
-                searcher = SmartSearcher(
-                    model=model_name,
-                    temperature=0,
-                    num_searches_to_run=2,
-                    num_sites_per_search=10,
-                    use_advanced_filters=False,
-                )
-                research = await searcher.invoke(prompt)
-            elif not researcher or researcher == "None" or researcher == "no_research":
-                research = ""
-            else:
-                research = await self.get_llm("researcher", "llm").invoke(prompt)
-            logger.info(f"Found Research for URL {question.page_url}:\n{research}")
-            return research
-
-    @staticmethod
-    def _get_research_prompt(
-        question: MetaculusQuestion, researcher: str | GeneralLlm
-    ) -> str:
-        if GeneralLlm.to_model_name(researcher) == "asknews/news-summaries":
-            return question.question_text
-
-        prompt = clean_indents(
-            f"""
-            You are an assistant to a superforecaster.
-            The superforecaster will give you a question they intend to forecast on.
-            To be a great assistant, you generate a concise but detailed rundown of the most relevant news, including if the question would resolve Yes or No based on current information.
-            You do not produce forecasts yourself.
-
-            Question:
-            {question.question_text}
-
-            This question's outcome will be determined by the specific criteria below:
-            {question.resolution_criteria}
-
-            {question.fine_print}
-            """
+                for step in steps:
+                    if isinstance(step, BaseException):
+                        logger.warning(f"Research step failed: {step!r}")
+                    elif step:
+                        sections.append(step)
+            if not any(section.startswith("## Recent news") for section in sections):
+                try:
+                    sections.append(await self._google_news(client, query))
+                except Exception as error:
+                    logger.warning(f"Google News fallback failed: {error!r}")
+        research = "\n\n".join(section for section in sections if section)
+        research = research[:_MAX_RESEARCH_CHARS]
+        if research:
+            self._research_cache[cache_key] = research
+        logger.info(
+            f"Research for {question.page_url}: {len(research)} characters, "
+            f"{sum(1 for section in sections if section)} section(s)"
         )
-        return prompt
+        return research
+
+    async def _tavily(self, client: httpx.AsyncClient, endpoint: str, body: dict) -> dict:
+        base_url = os.getenv("TAVILY_API_BASE_URL", "https://api.tavily.com").rstrip("/")
+        response = await client.post(
+            f"{base_url}/{endpoint}",
+            headers={"Authorization": f"Bearer {os.environ['TAVILY_API_KEY']}"},
+            json=body,
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def _tavily_search(
+        self, client: httpx.AsyncClient, query: str, news: bool
+    ) -> str:
+        body = {
+            "query": query,
+            "topic": "news" if news else "general",
+            "search_depth": "basic",
+            "max_results": 8 if news else 5,
+            "include_published_date": True,
+        }
+        if news:
+            body["time_range"] = "month"
+        results = (await self._tavily(client, "search", body)).get("results", [])
+        lines = [
+            f"- {item.get('published_date') or 'undated'} | {item.get('title', '')}: "
+            f"{(item.get('content') or '')[:600]} ({item.get('url', '')})"
+            for item in results
+        ]
+        if not lines:
+            return ""
+        title = "## Recent news (Tavily, last month)" if news else "## Web results (Tavily)"
+        return title + "\n" + "\n".join(lines)
+
+    async def _tavily_sources(
+        self, client: httpx.AsyncClient, question: MetaculusQuestion, query: str
+    ) -> str:
+        urls = _source_urls(question)
+        if not urls:
+            return ""
+        body = {
+            "urls": urls,
+            "query": query,
+            "chunks_per_source": 4,
+            "extract_depth": "basic",
+        }
+        results = (await self._tavily(client, "extract", body)).get("results", [])
+        blocks = [
+            f"### {item.get('url', '')}\n{(item.get('raw_content') or '')[:3000]}"
+            for item in results
+            if item.get("raw_content")
+        ]
+        if not blocks:
+            return ""
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return f"## Pages named in the question, as fetched on {today}\n" + "\n\n".join(
+            blocks
+        )
+
+    async def _google_news(self, client: httpx.AsyncClient, query: str) -> str:
+        url = os.getenv("GOOGLE_NEWS_RSS_URL", "https://news.google.com/rss/search")
+        response = await client.get(
+            url,
+            params={"q": _headline_query(query), "hl": "en-US", "gl": "US", "ceid": "US:en"},
+        )
+        response.raise_for_status()
+        items = ElementTree.fromstring(response.text).findall("./channel/item")[:12]
+        lines = [
+            f"- {item.findtext('pubDate', 'undated')} | {item.findtext('title', '')}"
+            for item in items
+        ]
+        if not lines:
+            return ""
+        return "## Recent headlines (Google News, titles only)\n" + "\n".join(lines)
 
     ##################################### BINARY QUESTIONS #####################################
 
@@ -402,7 +508,7 @@ class FallTemplateBot2026(ForecastBot):
         prompt: str,
     ) -> ReasonedPrediction[float]:
         reasoning = await self._invoke_member(question, prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        logger.debug(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
             The text given to you is trying to give a probability forecast for a binary question.
@@ -484,7 +590,7 @@ class FallTemplateBot2026(ForecastBot):
             """
         )
         reasoning = await self._invoke_member(question, prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        logger.debug(f"Reasoning for URL {question.page_url}: {reasoning}")
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
             output_type=PredictedOptionList,
@@ -567,7 +673,7 @@ class FallTemplateBot2026(ForecastBot):
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
         reasoning = await self._invoke_member(question, prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        logger.debug(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
             The text given to you is trying to give a forecast distribution for a numeric question.
@@ -663,7 +769,7 @@ class FallTemplateBot2026(ForecastBot):
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
         reasoning = await self._invoke_member(question, prompt)
-        logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
+        logger.debug(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
             The text given to you is trying to give a forecast distribution for a date question.
@@ -849,13 +955,100 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
-if __name__ == "__main__":
+# The seasonal bot tournaments have been named like this since 2025: fall-aib-2025,
+# spring-aib-2026, summer-futureeval-2026, fall-futureeval-2026.
+SEASON_SLUG = re.compile(r"^(spring|summer|fall|winter)-(futureeval|aib)-20\d\d$")
+
+
+def _parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def season_tournaments(client: MetaculusClient) -> list[int | str]:
+    """The seasonal bot tournaments that take forecasts today, read from the API so a
+    new season needs no code change. Falls back to the id the library ships with."""
+    try:
+        response = httpx.get(
+            f"{client.base_url}/projects/tournaments/",
+            headers={"Authorization": f"Token {client.token}"},
+            timeout=30,
+        )
+        response.raise_for_status()
+        data = response.json()
+        projects = data.get("results", []) if isinstance(data, dict) else data
+        now = datetime.now(timezone.utc)
+        found: list[int | str] = []
+        for project in projects:
+            if project.get("type") != "tournament":
+                continue
+            if not SEASON_SLUG.match(project.get("slug") or ""):
+                continue
+            start = _parse_time(project.get("start_date"))
+            end = _parse_time(
+                project.get("forecasting_end_date") or project.get("close_date")
+            )
+            if (start is None or start <= now) and (end is None or now <= end):
+                found.append(project["id"])
+        if found:
+            return found
+        logger.warning("The API lists no seasonal tournament open today.")
+    except Exception as error:
+        logger.warning(f"Could not list the tournaments: {error!r}")
+    return [client.CURRENT_AI_COMPETITION_ID]
+
+
+def forecasting_account(client: MetaculusClient) -> str | None:
+    """The account behind the token. Stops the run if it is a person's account: the
+    bot tournaments take forecasts from bot accounts only."""
+    try:
+        response = httpx.get(
+            f"{client.base_url}/users/me/",
+            headers={"Authorization": f"Token {client.token}"},
+            timeout=30,
+            follow_redirects=True,
+        )
+        response.raise_for_status()
+        user = response.json()
+    except Exception as error:
+        logger.warning(f"Could not read the account behind the token: {error!r}")
+        return None
+    if user.get("is_bot") is False:
+        raise SystemExit(
+            f"❌  METACULUS_TOKEN belongs to the personal account '{user.get('username')}'. "
+            "Use the token of the bot account: "
+            "https://www.metaculus.com/accounts/settings/bots/"
+        )
+    return user.get("username")
+
+
+def tournaments_for(run_mode: str, client: MetaculusClient) -> list[int | str]:
+    if run_mode == "metaculus_cup":
+        # The Metaculus Cup may be uninitialized near the start of a season
+        # (Jan/May/Sep).
+        return [client.CURRENT_METACULUS_CUP_ID]
+    if run_mode == "test_questions":
+        # The bot-testing-area tournament has one question of every type, is not
+        # scored, and is where Metaculus asks bot makers to try changes.
+        return ["bot-testing-area"]
+    override = [item.strip() for item in os.getenv("TOURNAMENT_IDS", "").split(",")]
+    override = [item for item in override if item]
+    if override:
+        return [int(item) if item.isdigit() else item for item in override]
+    # The slug "minibench" always points at the MiniBench round that is running.
+    return [*season_tournaments(client), client.CURRENT_MINIBENCH_ID]
+
+
+def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
+    # httpx logs every URL at INFO, and a search URL can carry the question text.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
-    parser = argparse.ArgumentParser(description="Run the template forecasting bot")
+    parser = argparse.ArgumentParser(description="Run the forecasting bot")
     parser.add_argument(
         "--mode",
         type=str,
@@ -863,100 +1056,95 @@ if __name__ == "__main__":
         default="tournament",
         help="What to forecast on (default: tournament)",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Forecast but publish nothing to Metaculus",
+    )
+    args = parser.parse_args(argv)
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
+    publish_to_metaculus = not args.dry_run
 
     check_environment(strict=True)
-    publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    # Configure the bot. Three predictions per question, each from the next
-    # ensemble member (Gemini, Groq, OpenRouter: whichever keys are set), and the
-    # template takes their median. Each prediction costs 1 forecast call plus 1
-    # parse call. News comes from Tavily and, where the Google account still has
-    # Gemini 2.5, from Google Search; the research summary is off.
-    ensemble = build_ensemble()
-    parser_llm = build_parser_llm()
+    gate = CallGate()
+    members = build_forecasters(gate)
+    parser_llm = build_parser(gate)
+    if not members or parser_llm is None:
+        print(
+            "❌  No forecasting model can run with the keys that are set. "
+            "GEMINI_API_KEY is the one this bot needs."
+        )
+        return 1
     print(
-        "🧠  Ensemble members: "
-        + " | ".join(" → ".join(llm.model for llm in member) for member in ensemble)
-        + f"\n    Parser: {parser_llm.model}\n"
+        "🧠  Forecasters: "
+        + " | ".join(" → ".join(llm.model for llm in member.chain) for member in members)
+        + "\n    Parser: "
+        + " → ".join(llm.model for llm in parser_llm.chain)
+        + "\n"
     )
+
+    # One research pass per question and, by default, three predictions that take
+    # turns between the members. The template takes their median.
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
-        predictions_per_research_report=3,
+        predictions_per_research_report=int(os.getenv("PREDICTIONS_PER_QUESTION") or 3),
         use_research_summary_to_forecast=False,
         enable_summarize_research=False,
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
-        skip_previously_forecasted_questions=True,
+        # The bot tournaments ask for one forecast per question. Elsewhere a rerun
+        # replaces the forecast, which is what a test wants.
+        skip_previously_forecasted_questions=run_mode == "tournament",
         extra_metadata_in_explanation=True,
         llms={
-            "default": ensemble[0][0] if ensemble else parser_llm,
+            "default": members[0],
             "summarizer": parser_llm,
             "researcher": "no_research",
             "parser": parser_llm,
         },
     )
-    template_bot._ensemble = ensemble
+    template_bot._members = members
+    template_bot._member_calls = {}
+    template_bot._research_cache = {}
 
-    # Per-mode tournament URL shown in the summary banner footer. These
-    # piggyback on the forecasting_tools SDK constants and need updating
-    # whenever those rotate seasons.
-    TOURNAMENT_URLS = {
-        "tournament": "https://www.metaculus.com/tournament/fall-futureeval-2026/",
-        "metaculus_cup": "https://www.metaculus.com/tournament/metaculus-cup-fall-2026/",
-        "test_questions": "https://www.metaculus.com/tournament/bot-testing-area/",
-    }
+    account = forecasting_account(template_bot.metaculus_client)
+    print(f"👤  Forecasting as: {account or 'unknown account'}")
+    targets = tournaments_for(run_mode, template_bot.metaculus_client)
+    print(f"🎯  Forecasting on: {', '.join(str(target) for target in targets)}\n")
 
-    # Dispatch on mode. Each branch produces a list of ForecastReport (or
-    # exceptions, since return_exceptions=True) which then flows into the
-    # summary printers below.
-    client = MetaculusClient()
-    if run_mode == "tournament":
-        # poetry.lock pins forecasting-tools 0.2.92, whose
-        # CURRENT_AI_COMPETITION_ID is still the summer 2026 tournament (33022),
-        # so the fall one is named explicitly. Drop this once the lock moves to
-        # 0.3.x, where the constant is FE_FALL_2026_ID = 33121.
-        fall_futureeval_2026_id = 33121
+    # All tournaments in one event loop: the gate's locks belong to the loop.
+    async def forecast_on_all() -> list:
+        reports: list = []
+        for target in targets:
+            try:
+                reports += await template_bot.forecast_on_tournament(
+                    target, return_exceptions=True
+                )
+            except Exception as error:
+                logger.error(f"Could not forecast on {target}: {error!r}")
+                reports.append(error)
+        return reports
 
-        # Both tournaments in one event loop: the class-level Semaphore binds to
-        # the first loop, and a second asyncio.run would fail on contention.
-        async def forecast_on_both() -> list:
-            seasonal_reports = await template_bot.forecast_on_tournament(
-                fall_futureeval_2026_id, return_exceptions=True
-            )
-            minibench_reports = await template_bot.forecast_on_tournament(
-                client.CURRENT_MINIBENCH_ID, return_exceptions=True
-            )
-            return seasonal_reports + minibench_reports
+    forecast_reports = asyncio.run(forecast_on_all())
 
-        forecast_reports = asyncio.run(forecast_on_both())
-    elif run_mode == "metaculus_cup":
-        # The Metaculus Cup may be uninitialized near the start of a season
-        # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
-        # MetaculusClient.AI_2027_TOURNAMENT_ID = "ai-2027" are also valid
-        # targets here.
-        template_bot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_METACULUS_CUP_ID, return_exceptions=True
-            )
-        )
-    elif run_mode == "test_questions":
-        # The bot-testing-area tournament contains all question types and is
-        # the recommended target for smoke-testing your bot.
-        # https://www.metaculus.com/tournament/bot-testing-area/
-        template_bot.skip_previously_forecasted_questions = False
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                "bot-testing-area", return_exceptions=True
-            )
-        )
-
-    template_bot.log_report_summary(forecast_reports)
+    template_bot.log_report_summary(forecast_reports, raise_errors=False)
+    tournament_url = (
+        f"https://www.metaculus.com/tournament/{targets[0]}/" if targets else None
+    )
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
-        tournament_url=TOURNAMENT_URLS.get(run_mode),
+        tournament_url=tournament_url,
     )
+    write_job_summary(forecast_reports, publish_to_metaculus, run_mode)
+
+    # A question that failed is tried again by the next run while it stays open, so
+    # only a run where nothing worked is reported as failed.
+    failures = [report for report in forecast_reports if isinstance(report, BaseException)]
+    return 1 if failures and len(failures) == len(forecast_reports) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

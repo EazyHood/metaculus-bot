@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import warnings
 from typing import Any, Sequence
@@ -57,26 +58,44 @@ def silence_noisy_dependencies() -> None:
 
 def check_environment(strict: bool = True) -> None:
     """
-    Verify METACULUS_TOKEN is set; warn if no LLM key is configured. On
-    failure with strict=True, exits the process with a non-zero status.
+    Verify METACULUS_TOKEN and at least one model key are set. On failure with
+    strict=True, exits the process with a non-zero status.
     """
     problems: list[str] = []
 
     if not _is_real_env("METACULUS_TOKEN"):
         problems.append(
-            "METACULUS_TOKEN is missing or still a placeholder. "
-            "Get one at https://www.metaculus.com/futureeval/participate/"
+            "METACULUS_TOKEN is missing or still a placeholder. Create the bot "
+            "account and copy its token at "
+            "https://www.metaculus.com/accounts/settings/bots/"
         )
 
     has_llm_key = any(
         _is_real_env(k)
-        for k in ("OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+        for k in (
+            "GEMINI_API_KEY",
+            "GROQ_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        )
     )
     if not has_llm_key:
+        problems.append(
+            "No model key set. This bot forecasts with Gemini: set GEMINI_API_KEY "
+            "(free, no card: https://aistudio.google.com/apikey)."
+        )
+    elif not _is_real_env("GEMINI_API_KEY") and not os.getenv("FORECAST_MODELS"):
         print(
-            "⚠️  No LLM key set (OPENROUTER/OPENAI/ANTHROPIC). The bot will fall back\n"
-            "    to the Metaculus LLM proxy. Free OpenRouter credits: "
-            "https://forms.gle/aQdYMq9Pisrf1v7d8\n"
+            "⚠️  GEMINI_API_KEY is not set. The other free models score below a "
+            "uniform guess in this tournament, so they only parse answers unless "
+            "ALLOW_WEAK_FORECASTERS=true.\n"
+        )
+
+    if not _is_real_env("TAVILY_API_KEY"):
+        print(
+            "⚠️  TAVILY_API_KEY is not set: research is limited to Google News "
+            "headlines.\n"
         )
 
     if problems:
@@ -147,3 +166,40 @@ def print_run_summary_banner(
 
     print(banner)
     print()
+
+
+def write_job_summary(
+    forecast_reports: Sequence[Any], will_publish: bool, run_mode: str
+) -> None:
+    """
+    Adds a short table to the GitHub Actions run page: which questions were
+    answered and by which models. The forecasts themselves are left out, since
+    the page of a public repository is public while the question is still open.
+    """
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    from forecasting_tools import ForecastReport
+
+    mode = "published" if will_publish else "dry run"
+    lines = [f"### Forecast run: {run_mode}, {mode}", ""]
+    if not forecast_reports:
+        lines.append("No open question was waiting for a forecast.")
+    else:
+        lines += ["| Question | Result | Models |", "| --- | --- | --- |"]
+        for report in forecast_reports:
+            if isinstance(report, ForecastReport):
+                models = sorted(
+                    set(re.findall(r"\(Model: ([^)]+)\)", report.explanation or ""))
+                )
+                result = "ok"
+                if report.errors:
+                    result = f"ok, with {len(report.errors)} minor error(s)"
+                lines.append(
+                    f"| {report.question.page_url} | {result} | {', '.join(models)} |"
+                )
+            else:
+                message = " ".join(str(report).split())[:200].replace("|", "/")
+                lines.append(f"| - | failed: {type(report).__name__}: {message} | |")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
