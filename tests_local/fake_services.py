@@ -6,6 +6,7 @@ on 2026-12-02 (fixtures/bot_testing_area_posts.json).
 """
 
 import ast
+import asyncio
 import copy
 import json
 import re
@@ -17,6 +18,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 FIXTURES = Path(__file__).parent / "fixtures"
+# Two of the formats Metaculus refuses in a comment (utils/credential_detection.py).
+KEY_SHAPED = re.compile(r"(?<![A-Za-z0-9\-])(?:AIza[0-9A-Za-z_\-]{35}|tvly-(?:dev-|prod-)?[A-Za-z0-9]{24,})")
 SEASON_ID = 33121
 NEXT_SEASON_ID = 39999
 
@@ -35,7 +38,10 @@ class FakeServices:
         self.requests: list[tuple[str, str, object]] = []
         self.unexpected: list[str] = []
         self.tavily_status = 200
-        self.account = {"id": 999, "username": "test-bot", "is_bot": True}
+        self.tavily_content = "Something relevant happened. " * 5
+        self.account = {"id": 999, "username": "test-bot", "is_bot": True, "is_primary_bot": True}
+        self.account_status = 200
+        self.extra_tournaments: list[dict] = []
         self.forecast_status = 201
         self._server: ThreadingHTTPServer | None = None
 
@@ -69,7 +75,7 @@ class FakeServices:
             project(NEXT_SEASON_ID, "spring-futureeval-2027", 34, 150),
             project(33300, "metaculus-cup-fall-2026", -65, 35),
             project(33301, "fall-futureeval-2026-practice", -65, 35, kind="question_series"),
-        ]
+        ] + self.extra_tournaments
 
     # ---- server ---------------------------------------------------------------------
     def start(self) -> str:
@@ -99,7 +105,7 @@ class FakeServices:
                 elif url.path == "/api/projects/tournaments/":
                     self._send(200, services.tournaments())
                 elif url.path == "/api/users/me/":
-                    self._send(200, services.account)
+                    self._send(services.account_status, services.account)
                 elif url.path == "/gnews":
                     rss = (
                         '<?xml version="1.0"?><rss><channel>'
@@ -122,7 +128,11 @@ class FakeServices:
                 if url.path == "/api/questions/forecast/":
                     self._send(services.forecast_status, [])
                 elif url.path == "/api/comments/create/":
-                    self._send(201, {"id": 1})
+                    text = (body.get("text") or "").replace("\_", "_").replace("\-", "-")
+                    if KEY_SHAPED.search(text):  # as Metaculus does since 13-nov-2026
+                        self._send(400, {"text": ["CREDENTIAL_DETECTED"]})
+                    else:
+                        self._send(201, {"id": 1})
                 elif url.path == "/tavily/search":
                     if services.tavily_status != 200:
                         self._send(services.tavily_status, {"detail": {"error": "usage limit"}})
@@ -136,7 +146,7 @@ class FakeServices:
                                 {
                                     "title": "A dated article" if news else "A reference page",
                                     "url": "https://example.org/a",
-                                    "content": "Something relevant happened. " * 5,
+                                    "content": services.tavily_content,
                                     "score": 0.9,
                                     "published_date": "Tue, 01 Dec 2026 17:00:00 GMT" if news else None,
                                 }
@@ -176,7 +186,13 @@ class FakeServices:
 
 
 def block_the_internet() -> list[str]:
-    """Makes any connection that leaves this machine fail, and records the attempt."""
+    """Makes any connection that leaves this machine fail, and records the attempt.
+    On Windows it also switches asyncio to the selector loop: the default Proactor
+    loop connects without socket.connect, so async requests would slip past."""
+    import sys
+
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     attempts: list[str] = []
     real_connect = socket.socket.connect
 
@@ -249,9 +265,26 @@ def fake_parse(prompt: str) -> str:
     raise AssertionError("fake_parse does not know this type:\n" + asked)
 
 
-def install_fake_models(fail_models: set[str] | None = None) -> list[tuple[str, str]]:
+FAILURES = {
+    "429": "429 RESOURCE_EXHAUSTED: quota exceeded for {model}",
+    "timeout": "litellm.Timeout: Connection timed out after 180.0 seconds ({model})",
+    "503": "503 UNAVAILABLE: the model {model} is overloaded",
+    "400": "400 INVALID_ARGUMENT: the request to {model} is not valid",
+}
+
+
+def install_fake_models(
+    fail_models: set[str] | None = None,
+    failure: str = "429",
+    latency: float = 0.02,
+    rewrite=None,
+) -> list[tuple[str, str]]:
     """Replaces the one method where forecasting-tools calls a provider. Returns the
-    list that fills with (model, 'forecast' | 'parse') as the bot makes its calls."""
+    list that fills with (model, 'forecast' | 'parse') as the bot makes its calls.
+
+    Every call takes `latency` seconds, like a real one, so that concurrent
+    predictions queue behind each other. `rewrite(kind, prompt, answer)` can change an
+    answer to play a model or a parser that gets one prediction wrong."""
     from forecasting_tools import GeneralLlm
     from forecasting_tools.ai_models.ai_utils.response_types import TextTokenCostResponse
 
@@ -261,10 +294,14 @@ def install_fake_models(fail_models: set[str] | None = None) -> list[tuple[str, 
     async def direct_call(self, prompt) -> TextTokenCostResponse:
         text = prompt if isinstance(prompt, str) else json.dumps(prompt)
         parsing = "convert text into structured data" in text
-        calls.append((self.model, "parse" if parsing else "forecast"))
+        kind = "parse" if parsing else "forecast"
+        calls.append((self.model, kind))
+        await asyncio.sleep(latency)
         if self.model in fail_models:
-            raise RuntimeError(f"429 RESOURCE_EXHAUSTED: quota exceeded for {self.model}")
+            raise RuntimeError(FAILURES[failure].format(model=self.model))
         answer = fake_parse(text) if parsing else fake_forecast(text)
+        if rewrite is not None:
+            answer = rewrite(kind, text, answer)
         return TextTokenCostResponse(
             data=answer,
             prompt_tokens_used=10,

@@ -27,6 +27,20 @@ _PLACEHOLDER_ENV_VALUES = {
 }
 
 
+# What forecasting-tools and pydantic quote when a parse fails: the model's text
+# between ```, the parsed values (input_value=...), percentiles and probabilities.
+_QUOTED_VALUES = re.compile(
+    r"input_value=.*?(?=, input_type=|$)|Percentile\([^)]*\)|Value: [-0-9.e+]+|probability[\"']?: ?[-0-9.e+]+",
+    re.S,
+)
+
+
+def hide_values(text: str) -> str:
+    """The part of a message that can be public while a question is open: what comes
+    before any quoted model text, with quoted values masked."""
+    return _QUOTED_VALUES.sub("[hidden]", text.split("```", 1)[0])
+
+
 def _is_real_env(name: str) -> bool:
     val = os.getenv(name)
     return bool(val and val.strip() and val.strip() not in _PLACEHOLDER_ENV_VALUES)
@@ -63,6 +77,30 @@ def check_environment(strict: bool = True) -> None:
     """
     problems: list[str] = []
 
+    for name in (
+        "METACULUS_TOKEN",
+        "GEMINI_API_KEY",
+        "TAVILY_API_KEY",
+        "GROQ_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+    ):
+        value = os.getenv(name) or ""
+        if value and (not value.isascii() or any(char.isspace() for char in value)):
+            if name in ("METACULUS_TOKEN", "GEMINI_API_KEY"):
+                problems.append(
+                    f"{name} has a space or an invisible character: store it again."
+                )
+            else:
+                # Without it the bot still forecasts (Tavily falls back to Google
+                # News), so it is dropped rather than stopping every run.
+                os.environ.pop(name)
+                print(
+                    f"⚠️  {name} has a space or an invisible character: it is ignored "
+                    "in this run. Store it again.\n"
+                )
+
     if not _is_real_env("METACULUS_TOKEN"):
         problems.append(
             "METACULUS_TOKEN is missing or still a placeholder. Create the bot "
@@ -88,8 +126,8 @@ def check_environment(strict: bool = True) -> None:
     elif not _is_real_env("GEMINI_API_KEY") and not os.getenv("FORECAST_MODELS"):
         print(
             "⚠️  GEMINI_API_KEY is not set. The other free models score below a "
-            "uniform guess in this tournament, so they only parse answers unless "
-            "ALLOW_WEAK_FORECASTERS=true.\n"
+            "missed question (0) in this tournament, so they only parse answers "
+            "unless ALLOW_WEAK_FORECASTERS=true.\n"
         )
 
     if not _is_real_env("TAVILY_API_KEY"):
@@ -159,7 +197,8 @@ def print_run_summary_banner(
     if exceptions:
         print()
         for exc in exceptions:
-            msg = str(exc)
+            # Quoted model text and values are left out: this output is public.
+            msg = hide_values(str(exc))
             if len(msg) > 200:
                 msg = msg[:200] + "..."
             print(f"  ❌ {type(exc).__name__}: {msg}")
@@ -169,7 +208,10 @@ def print_run_summary_banner(
 
 
 def write_job_summary(
-    forecast_reports: Sequence[Any], will_publish: bool, run_mode: str
+    forecast_reports: Sequence[Any],
+    will_publish: bool,
+    run_mode: str,
+    notes: Sequence[str] = (),
 ) -> None:
     """
     Adds a short table to the GitHub Actions run page: which questions were
@@ -183,6 +225,9 @@ def write_job_summary(
 
     mode = "published" if will_publish else "dry run"
     lines = [f"### Forecast run: {run_mode}, {mode}", ""]
+    lines += [f"> {note}" for note in notes]
+    if notes:
+        lines.append("")
     if not forecast_reports:
         lines.append("No open question was waiting for a forecast.")
     else:
@@ -199,7 +244,8 @@ def write_job_summary(
                     f"| {report.question.page_url} | {result} | {', '.join(models)} |"
                 )
             else:
-                message = " ".join(str(report).split())[:200].replace("|", "/")
+                text = hide_values(str(report))
+                message = " ".join(text.split())[:200].replace("|", "/")
                 lines.append(f"| - | failed: {type(report).__name__}: {message} | |")
     with open(path, "a", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")

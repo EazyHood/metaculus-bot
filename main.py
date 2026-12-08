@@ -1,9 +1,12 @@
 import argparse
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
 import time
+import unicodedata
 import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timezone
 from typing import Literal
@@ -14,6 +17,7 @@ import httpx
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
     check_environment,
+    hide_values,
     print_run_summary_banner,
     print_startup_banner,
     silence_noisy_dependencies,
@@ -39,6 +43,7 @@ from forecasting_tools import (
     PredictionTypes,
     PredictionAffirmed,
     BinaryPrediction,
+    PredictedOption,
     PredictedOptionList,
     ReasonedPrediction,
     clean_indents,
@@ -51,7 +56,8 @@ logger = logging.getLogger(__name__)
 
 ################################ WHO FORECASTS ################################
 # Each prediction of a question comes from the next "member", a fallback chain of
-# models, and the template takes the median of the predictions.
+# models, and the template aggregates them: the median for binary and numeric
+# questions, the mean for multiple choice.
 #
 # Only Gemini models forecast. On the Fall 2026 leaderboard of 2026-12-02 (81 scored
 # questions, 788 bots), Metaculus's own same-prompt bots scored, per question:
@@ -91,11 +97,47 @@ _KEY_FOR_PROVIDER = {
 # tokens per minute for each model, and Groq allows 8K tokens a minute.
 _MIN_SECONDS_BETWEEN_CALLS = {"gemini": 13.0, "groq": 21.0, "openrouter": 4.0}
 _MIN_SECONDS_BY_MODEL = {"groq/openai/gpt-oss-120b": 62.0}
-# After this many rate-limit answers in a row, a model rests until the run ends.
-_RATE_LIMIT_STRIKES = 2
+# After this many rate limits, timeouts or "overloaded" answers in a row, a model
+# rests until the run ends: the next model of the chain answers instead.
+_STRIKES_TO_REST = 2
+_STRIKE_MARKS = (
+    "429", "ratelimit", "rate limit", "rate_limit", "resource_exhausted", "quota",
+    "timeout", "timed out", "503", "overloaded", "unavailable", "internalservererror",
+    "apiconnectionerror", "connection error", "connecterror", "server disconnected",
+    "remoteprotocolerror",
+)
 
 _MAX_RESEARCH_CHARS = 20000
-_URL = re.compile(r"https?://[^\s<>\"')\]]+")
+# A link, with the two things Metaculus does to links in markdown: characters escaped
+# with a backslash (`\(`, `\_`) and parentheses inside the path (`.../Mercury_(planet)`).
+_URL = re.compile(r"https?://(?:\\.|\([^\s<>\"'()]*\)|[^\s<>\"'()\]\\])+")
+_ESCAPED = re.compile(r"\\(.)")
+
+# Metaculus refuses a comment that contains something shaped like an API key
+# (utils/credential_detection.py in Metaculus/metaculus), and the comment carries the
+# research. A page quoted in the research could hold such a string, so it is redacted.
+_CREDENTIAL = re.compile(
+    r"(?<![A-Za-z0-9\-])(?:"
+    r"sk-or-v1-[0-9a-f]{64}"
+    r"|sk-ant-[a-z]+\d{2}-[A-Za-z0-9_\-]{80,}"
+    r"|sk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{40,}"
+    r"|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}"
+    r"|sk-[0-9a-f]{32}(?![A-Za-z0-9\-])"
+    r"|pplx-[A-Za-z0-9]{40,}"
+    r"|AIza[0-9A-Za-z_\-]{35}"
+    r"|xai-[A-Za-z0-9]{70,}"
+    r"|gsk_[A-Za-z0-9]{48,}"
+    r"|hf_[A-Za-z0-9]{30,}"
+    r"|tvly-(?:dev-|prod-)?[A-Za-z0-9]{24,}"
+    r"|fc-[0-9a-f]{32}"
+    r"|e2b_[0-9a-f]{40}"
+    r"|gh[pousr]_[A-Za-z0-9]{36,}"
+    r"|github_pat_[A-Za-z0-9_]{80,}"
+    r"|xox[abeprs]-\d+-[A-Za-z0-9\-]{20,}"
+    r"|xapp-\d-[A-Za-z0-9\-]{20,}"
+    r"|pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{50,}"
+    r")"
+)
 _HEADLINE_STOPWORDS = frozenset(
     "a an and any are as at be been before between by for from has have how in is it "
     "its many much of on or than that the their there these this to was were what when "
@@ -125,14 +167,25 @@ def _has_key(model: str) -> bool:
     return key is None or bool(os.getenv(key))
 
 
-def _is_rate_limit(error: BaseException) -> bool:
+def _is_strike(error: BaseException) -> bool:
+    """A failure that says the model is out of quota, slow or overloaded right now,
+    rather than a problem with this one prompt."""
     text = f"{type(error).__name__} {error}".lower()
-    marks = ("429", "ratelimit", "rate limit", "rate_limit", "resource_exhausted", "quota")
-    return any(mark in text for mark in marks)
+    return any(mark in text for mark in _STRIKE_MARKS)
+
+
+def _redact_credentials(text: str) -> str:
+    text = text.replace("\\_", "_").replace("\\-", "-")
+    return _CREDENTIAL.sub("[redacted]", text)
+
+
+class ModelResting(Exception):
+    """The model failed too often in this run; the chain moves on without calling it."""
 
 
 class CallGate:
-    """Spaces the calls to each model and rests a model that keeps answering 429."""
+    """Spaces the calls to each model and rests a model that keeps failing with
+    rate limits, timeouts or overload."""
 
     def __init__(self) -> None:
         self._locks: dict[tuple[int, str], asyncio.Lock] = {}
@@ -140,12 +193,12 @@ class CallGate:
         self._strikes: dict[str, int] = {}
 
     def is_resting(self, model: str) -> bool:
-        return self._strikes.get(model, 0) >= _RATE_LIMIT_STRIKES
+        return self._strikes.get(model, 0) >= _STRIKES_TO_REST
 
     def record(self, model: str, error: BaseException | None) -> None:
         if error is None:
             self._strikes[model] = 0
-        elif _is_rate_limit(error):
+        elif _is_strike(error):
             self._strikes[model] = self._strikes.get(model, 0) + 1
 
     async def call(
@@ -158,6 +211,10 @@ class CallGate:
         key = (id(asyncio.get_running_loop()), llm.model)
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
+            # Checked again here: the predictions that queued behind a failing call
+            # must not each pay for their own failure.
+            if self.is_resting(llm.model):
+                raise ModelResting(llm.model)
             wait = self._last_call.get(llm.model, float("-inf")) + gap - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
@@ -185,10 +242,13 @@ class ChainLlm(GeneralLlm):
         errors = []
         for llm in self.chain:
             if self.gate.is_resting(llm.model):
-                errors.append(f"{llm.model}: resting after repeated rate limits")
+                errors.append(f"{llm.model}: resting after repeated failures")
                 continue
             try:
                 text = await self.gate.call(llm, prompt, system_prompt)
+            except ModelResting:
+                errors.append(f"{llm.model}: resting after repeated failures")
+                continue
             except Exception as error:
                 self.gate.record(llm.model, error)
                 errors.append(f"{llm.model}: {error!r}"[:300])
@@ -237,7 +297,7 @@ def _source_urls(question: MetaculusQuestion) -> list[str]:
         question.background_info,
     ):
         for url in _URL.findall(text or ""):
-            url = url.rstrip(".,;:!?*_")
+            url = _ESCAPED.sub(r"\1", url).rstrip(".,;:!?*_")
             if "metaculus.com" not in url and url not in urls:
                 urls.append(url)
     return urls[:3]
@@ -245,9 +305,81 @@ def _source_urls(question: MetaculusQuestion) -> list[str]:
 
 def _headline_query(text: str) -> str:
     """Google News answers short keyword queries, not whole questions."""
-    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'.\-]*", text)
+    words = re.findall(r"[^\W_][\w'.\-]*", text)
     kept = [word for word in words if word.lower() not in _HEADLINE_STOPWORDS]
     return " ".join(kept[:9])
+
+
+def _option_key(name: str) -> str:
+    """An option name with the differences a parser introduces taken out: case,
+    spacing, typographic quotes and dashes, and a "≥" written as ">="."""
+    name = unicodedata.normalize("NFKC", name).casefold()
+    for typographic, plain in (
+        ("\u2018", "'"), ("\u2019", "'"), ("\u201c", '"'), ("\u201d", '"'),
+        ("\u2013", "-"), ("\u2014", "-"), ("\u2212", "-"),
+        ("\u2265", ">="), ("\u2264", "<="),
+    ):
+        name = name.replace(typographic, plain)
+    name = re.sub(r"^option\s*[_:]?\s*", "", name)
+    return re.sub(r"\s+", "", name).strip(".:()")
+
+
+def _match_options(predicted: PredictedOptionList, options: list[str]) -> PredictedOptionList:
+    """Puts the question's exact option names on a parsed answer. Tries the exact
+    name, then the name without spelling differences, then a letter: the template's
+    prompt asks for "Option_A: Probability_A", so a literal answer comes back as A, B,
+    C in the order of the options. Raises when an answer names something that is not
+    an option or names one option twice, so that one bad prediction fails alone
+    instead of the whole question."""
+    by_key = {_option_key(option): option for option in options}
+    if len(by_key) != len(options):
+        return predicted  # options that only differ in spelling: leave them as parsed
+    letters = {}
+    if len(options) <= 26 and not any(len(key) == 1 and key.isalpha() for key in by_key):
+        letters = {chr(ord("a") + index): option for index, option in enumerate(options)}
+    matched: dict[str, float] = {}
+    for item in predicted.predicted_options:
+        key = _option_key(item.option_name)
+        option = (
+            item.option_name if item.option_name in options
+            else by_key.get(key) or letters.get(key)
+        )
+        if option is None:
+            raise ValueError(f"{item.option_name!r} is not one of the options {options}")
+        if option in matched:
+            raise ValueError(f"The answer gives {option!r} twice")
+        matched[option] = item.probability
+    # The parser is told to keep 0% options; one it dropped anyway had nothing on it.
+    return PredictedOptionList(
+        predicted_options=[
+            PredictedOption(option_name=option, probability=matched.get(option, 0.0))
+            for option in options
+        ]
+    )
+
+
+def _repair_distribution(value: NumericDistribution, question) -> NumericDistribution:
+    """Returns a distribution the library can turn into a CDF. Percentiles that repeat
+    (often two pinned to the open lower bound) break forecasting-tools 0.3.7, so they
+    are spread by a millionth of the range; the answer is otherwise unchanged."""
+    try:
+        value.get_cdf()
+        return value
+    except Exception:
+        pass
+    step = 1e-6 * (value.upper_bound - value.lower_bound)
+    values = [percentile.value for percentile in value.declared_percentiles]
+    for index in range(1, len(values)):
+        values[index] = max(values[index], values[index - 1] + step)
+    repaired = NumericDistribution.from_question(
+        [
+            Percentile(percentile=percentile.percentile, value=new_value)
+            for percentile, new_value in zip(value.declared_percentiles, values)
+        ],
+        question,
+    )
+    repaired.get_cdf()  # if this still fails, the prediction fails alone
+    return repaired
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -335,6 +467,32 @@ class FallTemplateBot2026(ForecastBot):
 
     ##################################### ENSEMBLE #####################################
 
+    async def _make_prediction(self, question, research):
+        """Checks each prediction on its own, so that one bad answer out of three fails
+        alone instead of breaking the aggregation of the whole question."""
+        prediction = await super()._make_prediction(question, research)
+        value = prediction.prediction_value
+        if isinstance(question, MultipleChoiceQuestion) and isinstance(
+            value, PredictedOptionList
+        ):
+            prediction.prediction_value = _match_options(value, question.options)
+        elif isinstance(value, NumericDistribution):
+            prediction.prediction_value = _repair_distribution(value, question)
+        return prediction
+
+    def _create_unified_explanation(self, *args, **kwargs) -> str:
+        """The comment, with anything shaped like an API key removed: Metaculus
+        refuses such a comment after the forecast is already published, and the bot
+        would then skip the question for good."""
+        return _redact_credentials(super()._create_unified_explanation(*args, **kwargs))
+
+    def _no_forecaster_left(self) -> bool:
+        return bool(self._members) and all(
+            self._members[0].gate.is_resting(llm.model)
+            for member in self._members
+            for llm in member.chain
+        )
+
     async def _invoke_member(self, question: MetaculusQuestion, prompt: str) -> str:
         """Ask the next member about this question. The text names the model that answered."""
         if not self._members:
@@ -354,9 +512,12 @@ class FallTemplateBot2026(ForecastBot):
         names, all from Tavily. Without Tavily, or when its news search fails, Google
         News headlines. Every step is optional: a failure leaves that section out."""
         query = (question.question_text or "")[:380]
-        cache_key = f"{query}|{question.resolution_criteria}"
+        cache_key = _research_key(question)
         if cache_key in self._research_cache:
-            return self._research_cache[cache_key]
+            return self._research_cache[cache_key]["text"]
+        if self._no_forecaster_left():
+            # Researching would spend Tavily credits on a question nobody can answer.
+            raise RuntimeError("No forecasting model can answer in this run: research skipped.")
         sections: list[str] = []
         async with httpx.AsyncClient(timeout=40, follow_redirects=True) as client:
             if os.getenv("TAVILY_API_KEY"):
@@ -377,9 +538,11 @@ class FallTemplateBot2026(ForecastBot):
                 except Exception as error:
                     logger.warning(f"Google News fallback failed: {error!r}")
         research = "\n\n".join(section for section in sections if section)
-        research = research[:_MAX_RESEARCH_CHARS]
+        research = _redact_credentials(research)[:_MAX_RESEARCH_CHARS]
         if research:
-            self._research_cache[cache_key] = research
+            self._research_cache[cache_key] = {"at": time.time(), "text": research}
+            # Saved now, not at the end: a run that `timeout` stops keeps its research.
+            save_research_cache(os.getenv("RESEARCH_CACHE_FILE"), self._research_cache)
         logger.info(
             f"Research for {question.page_url}: {len(research)} characters, "
             f"{sum(1 for section in sections if section)} section(s)"
@@ -524,7 +687,7 @@ class FallTemplateBot2026(ForecastBot):
         )
         decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
 
-        logger.info(
+        logger.debug(
             f"Forecasted URL {question.page_url} with prediction: {decimal_pred}."
         )
         return ReasonedPrediction(prediction_value=decimal_pred, reasoning=reasoning)
@@ -599,7 +762,7 @@ class FallTemplateBot2026(ForecastBot):
             additional_instructions=parsing_instructions,
         )
 
-        logger.info(
+        logger.debug(
             f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}."
         )
         return ReasonedPrediction(
@@ -697,7 +860,7 @@ class FallTemplateBot2026(ForecastBot):
             num_validation_samples=self._structure_output_validation_samples,
         )
         prediction = NumericDistribution.from_question(percentile_list, question)
-        logger.info(
+        logger.debug(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
         return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
@@ -797,7 +960,7 @@ class FallTemplateBot2026(ForecastBot):
             for percentile in date_percentile_list
         ]
         prediction = NumericDistribution.from_question(percentile_list, question)
-        logger.info(
+        logger.debug(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
         return ReasonedPrediction(prediction_value=prediction, reasoning=reasoning)
@@ -955,6 +1118,74 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+# Lines for the run page that are not about one question.
+NOTES: list[str] = []
+# The research of each question is kept between runs (the workflow saves this file in
+# GitHub's cache), so a question that has to be tried again does not spend Tavily
+# credits again. Questions stay open for 3 hours.
+RESEARCH_CACHE_HOURS = 6
+
+
+def _research_key(question: MetaculusQuestion) -> str:
+    content = f"{question.question_text}|{question.resolution_criteria}|{question.fine_print}"
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+    return f"{getattr(question, 'id_of_question', None)}:{digest}"
+
+
+def load_research_cache(path: str | None) -> dict:
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            entries = json.load(handle)
+        oldest = time.time() - RESEARCH_CACHE_HOURS * 3600
+        return {
+            key: entry for key, entry in entries.items()
+            if isinstance(entry, dict) and entry.get("at", 0) >= oldest and entry.get("text")
+        }
+    except Exception as error:
+        logger.warning(f"Could not read the research cache: {error!r}")
+        return {}
+
+
+def save_research_cache(path: str | None, entries: dict) -> None:
+    if not path:
+        return
+    try:
+        # Written to a temporary file first: a run cut short (the workflow's
+        # `timeout`, a cancelled job) never leaves a half-written cache.
+        with open(f"{path}.tmp", "w", encoding="utf-8") as handle:
+            json.dump(entries, handle)
+        os.replace(f"{path}.tmp", path)
+    except Exception as error:
+        logger.warning(f"Could not save the research cache: {error!r}")
+
+
+class PublicLogFilter(logging.Filter):
+    """The Actions log of a public repository is public while the questions are still
+    open. forecasting-tools quotes forecasts in its warnings and errors: the model's
+    text between ```, pydantic's input_value=37, "Value: 1.0", Percentile(...). For its
+    records only the text before the first colon is kept; every other record loses
+    the quoted text and values."""
+
+    NOTE = " [details hidden in the public log]"
+    _COLON = re.compile(r":\s")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        library = record.name.startswith("forecasting_tools")
+        kept = self._COLON.split(message, 1)[0] if library else hide_values(message)
+        error = record.exc_info[1] if record.exc_info else None
+        if kept != message or (error is not None and library):
+            record.msg = kept.rstrip() + self.NOTE
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+        return True
+
+# Seconds before the first retry of a failed account check (doubled for the second).
+_ACCOUNT_RETRY_SECONDS = 5
+
 # The seasonal bot tournaments have been named like this since 2025: fall-aib-2025,
 # spring-aib-2026, summer-futureeval-2026, fall-futureeval-2026.
 SEASON_SLUG = re.compile(r"^(spring|summer|fall|winter)-(futureeval|aib)-20\d\d$")
@@ -966,9 +1197,17 @@ def _parse_time(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def _is_season(project: dict) -> bool:
+    return bool(SEASON_SLUG.match(project.get("slug") or "")) or (
+        project.get("bot_leaderboard_status") == "bots_only"
+    )
+
+
 def season_tournaments(client: MetaculusClient) -> list[int | str]:
     """The seasonal bot tournaments that take forecasts today, read from the API so a
-    new season needs no code change. Falls back to the id the library ships with."""
+    new season needs no code change: a tournament counts if its slug follows the
+    seasons' naming or if its leaderboard is for bots only. Falls back to the id the
+    library ships with."""
     try:
         response = httpx.get(
             f"{client.base_url}/projects/tournaments/",
@@ -983,7 +1222,7 @@ def season_tournaments(client: MetaculusClient) -> list[int | str]:
         for project in projects:
             if project.get("type") != "tournament":
                 continue
-            if not SEASON_SLUG.match(project.get("slug") or ""):
+            if not _is_season(project):
                 continue
             start = _parse_time(project.get("start_date"))
             end = _parse_time(
@@ -994,33 +1233,51 @@ def season_tournaments(client: MetaculusClient) -> list[int | str]:
         if found:
             return found
         logger.warning("The API lists no seasonal tournament open today.")
+        NOTES.append("The API lists no seasonal bot tournament open today: only MiniBench is checked.")
     except Exception as error:
         logger.warning(f"Could not list the tournaments: {error!r}")
     return [client.CURRENT_AI_COMPETITION_ID]
 
 
-def forecasting_account(client: MetaculusClient) -> str | None:
-    """The account behind the token. Stops the run if it is a person's account: the
-    bot tournaments take forecasts from bot accounts only."""
-    try:
-        response = httpx.get(
-            f"{client.base_url}/users/me/",
-            headers={"Authorization": f"Token {client.token}"},
-            timeout=30,
-            follow_redirects=True,
+def forecasting_account(client: MetaculusClient, run_mode: str) -> str:
+    """The account behind the token. Stops the run when it cannot be read, when it is
+    a person's account (the bot tournaments take forecasts from bot accounts only)
+    and, in tournament mode, when it is not the owner's primary bot (Metaculus leaves
+    the others out of leaderboards and prizes)."""
+    for attempt in range(3):
+        try:
+            response = httpx.get(
+                f"{client.base_url}/users/me/",
+                headers={"Authorization": f"Token {client.token}"},
+                timeout=30,
+                follow_redirects=True,
+            )
+            response.raise_for_status()
+            user = response.json()
+            break
+        except Exception as error:
+            logger.warning(f"Could not read the account behind the token: {error!r}")
+            if attempt < 2:
+                time.sleep(_ACCOUNT_RETRY_SECONDS * (attempt + 1))
+    else:
+        raise SystemExit(
+            "❌  Could not check which account METACULUS_TOKEN belongs to, so nothing is "
+            "published in this run. The next run tries again."
         )
-        response.raise_for_status()
-        user = response.json()
-    except Exception as error:
-        logger.warning(f"Could not read the account behind the token: {error!r}")
-        return None
+    username = user.get("username") or str(user.get("id"))
     if user.get("is_bot") is False:
         raise SystemExit(
-            f"❌  METACULUS_TOKEN belongs to the personal account '{user.get('username')}'. "
+            f"❌  METACULUS_TOKEN belongs to the personal account '{username}'. "
             "Use the token of the bot account: "
             "https://www.metaculus.com/accounts/settings/bots/"
         )
-    return user.get("username")
+    if run_mode == "tournament" and user.get("is_primary_bot") is False:
+        raise SystemExit(
+            f"❌  '{username}' is not the primary bot of its owner: Metaculus leaves it "
+            "out of leaderboards and prizes. Use the token of the first bot: "
+            "https://www.metaculus.com/accounts/settings/bots/"
+        )
+    return username
 
 
 def tournaments_for(run_mode: str, client: MetaculusClient) -> list[int | str]:
@@ -1047,6 +1304,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     # httpx logs every URL at INFO, and a search URL can carry the question text.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        for handler in logging.getLogger().handlers:
+            if not any(isinstance(f, PublicLogFilter) for f in handler.filters):
+                handler.addFilter(PublicLogFilter())
+        # It warns "adjusting to 0.999" when it clamps a probability: that is a forecast.
+        logging.getLogger("forecasting_tools.data_models.binary_report").setLevel(logging.ERROR)
 
     parser = argparse.ArgumentParser(description="Run the forecasting bot")
     parser.add_argument(
@@ -1064,6 +1327,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
     publish_to_metaculus = not args.dry_run
+    NOTES.clear()
 
     check_environment(strict=True)
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
@@ -1086,7 +1350,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # One research pass per question and, by default, three predictions that take
-    # turns between the members. The template takes their median.
+    # turns between the members. The template aggregates them (median for binary
+    # and numeric questions, mean for multiple choice).
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
         predictions_per_research_report=int(os.getenv("PREDICTIONS_PER_QUESTION") or 3),
@@ -1107,10 +1372,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     template_bot._members = members
     template_bot._member_calls = {}
-    template_bot._research_cache = {}
+    cache_path = os.getenv("RESEARCH_CACHE_FILE")
+    template_bot._research_cache = load_research_cache(cache_path)
 
-    account = forecasting_account(template_bot.metaculus_client)
-    print(f"👤  Forecasting as: {account or 'unknown account'}")
+    account = forecasting_account(template_bot.metaculus_client, run_mode)
+    print(f"👤  Forecasting as: {account}")
     targets = tournaments_for(run_mode, template_bot.metaculus_client)
     print(f"🎯  Forecasting on: {', '.join(str(target) for target in targets)}\n")
 
@@ -1127,9 +1393,19 @@ def main(argv: list[str] | None = None) -> int:
                 reports.append(error)
         return reports
 
-    forecast_reports = asyncio.run(forecast_on_all())
+    try:
+        forecast_reports = asyncio.run(forecast_on_all())
+    finally:
+        save_research_cache(cache_path, template_bot._research_cache)
 
-    template_bot.log_report_summary(forecast_reports, raise_errors=False)
+    # The log of a public repository is public while the questions are still open,
+    # so in GitHub Actions only the errors are logged in full.
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        to_log = [report for report in forecast_reports if isinstance(report, BaseException)]
+    else:
+        to_log = forecast_reports
+    if to_log:
+        template_bot.log_report_summary(to_log, raise_errors=False)
     tournament_url = (
         f"https://www.metaculus.com/tournament/{targets[0]}/" if targets else None
     )
@@ -1138,7 +1414,7 @@ def main(argv: list[str] | None = None) -> int:
         will_publish=publish_to_metaculus,
         tournament_url=tournament_url,
     )
-    write_job_summary(forecast_reports, publish_to_metaculus, run_mode)
+    write_job_summary(forecast_reports, publish_to_metaculus, run_mode, NOTES)
 
     # A question that failed is tried again by the next run while it stays open, so
     # only a run where nothing worked is reported as failed.
