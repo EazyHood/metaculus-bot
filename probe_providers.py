@@ -1,31 +1,43 @@
 """Checks every service the bot depends on, from the machine that runs it.
 
 Without keys it only tells whether each service can be reached from here. With the
-keys set it also sends one tiny request per model the bot uses and reports the
+keys set it also sends one tiny request per model the bot uses (the forecasters of
+FORECAST_MODELS or the defaults in main.py, and the parsers) and reports the
 answer, which shows a wrong key, a retired model or an exhausted quota before a
 tournament question does. It never prints a key and it publishes nothing.
 
 Run by .github/workflows/probe_providers.yaml. Standard library only.
 """
 
+import ast
 import json
 import os
-import re
 import time
 import urllib.error
 import urllib.request
 
 PROMPT = "Reply with the single word OK."
+KEYS = ("METACULUS_TOKEN", "GEMINI_API_KEY", "TAVILY_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")
+ENDPOINTS = {
+    "groq": "https://api.groq.com/openai/v1/chat/completions",
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+}
 failures = 0
+secrets: list[str] = []
 
 
-def gemini_models() -> list[str]:
-    """The Gemini models that main.py names, so this list cannot drift from the bot."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(here, "main.py"), encoding="utf-8") as handle:
-        source = handle.read()
-    source += "," + os.getenv("FORECAST_MODELS", "")
-    return list(dict.fromkeys(re.findall(r"gemini/(gemini-[0-9][\w.\-]*)", source)))
+def usable_key(name: str) -> str | None:
+    """The key, or None if it is not set or cannot be used. A key stored with a
+    space or an invisible character would make the request fail in a way that
+    prints it, so it is refused here, without showing it."""
+    value = os.getenv(name) or ""
+    if not value:
+        return None
+    if not value.isascii() or any(char.isspace() for char in value):
+        report(False, name, 0, "has a space or an invisible character: store it again")
+        return None
+    secrets.append(value)
+    return value
 
 
 def call(url: str, headers: dict | None = None, body: dict | None = None) -> tuple[int, str]:
@@ -39,8 +51,10 @@ def call(url: str, headers: dict | None = None, body: dict | None = None) -> tup
             return response.status, response.read().decode(errors="replace")
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode(errors="replace")
-    except Exception as error:  # DNS, timeouts, refused connections
-        return 0, repr(error)
+    except urllib.error.URLError as error:  # DNS, refused connections, timeouts
+        return 0, f"URLError: {type(error.reason).__name__}"
+    except Exception as error:  # never the message: it can quote a header
+        return 0, type(error).__name__
     finally:
         time.sleep(1)
 
@@ -48,8 +62,28 @@ def call(url: str, headers: dict | None = None, body: dict | None = None) -> tup
 def report(ok: bool, label: str, status: int, text: str = "") -> None:
     global failures
     failures += 0 if ok else 1
-    detail = " ".join(text.split())[:220]
+    detail = " ".join(text.split())
+    for secret in secrets:
+        detail = detail.replace(secret, "***")
+    detail = detail[:220]
     print(f"{'OK  ' if ok else 'FAIL'} {label} | HTTP {status}" + (f" | {detail}" if detail else ""))
+
+
+def models_used() -> list[str]:
+    """The forecasters (FORECAST_MODELS, or DEFAULT_FORECAST_MODELS of main.py) and
+    the parsers (PARSER_MODELS), read from main.py without importing it."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "main.py"), encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+    values = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id in ("DEFAULT_FORECAST_MODELS", "PARSER_MODELS"):
+                values[node.targets[0].id] = ast.literal_eval(node.value)
+    roster = os.getenv("FORECAST_MODELS") or values["DEFAULT_FORECAST_MODELS"]
+    names = [name.strip() for name in roster.split(",") if name.strip()]
+    names += [name for name, _ in values["PARSER_MODELS"]]
+    return list(dict.fromkeys(names))
 
 
 def reachable() -> None:
@@ -76,53 +110,79 @@ def metaculus(token: str) -> None:
         report(False, "token", status, text)
         return
     user = json.loads(text)
-    is_bot = user.get("is_bot")
-    report(is_bot is not False, f"account '{user.get('username')}' (is_bot={is_bot})", status,
-           "" if is_bot is not False else "this is a personal account: use the bot's token")
+    label = f"account '{user.get('username')}' (is_bot={user.get('is_bot')}, is_primary_bot={user.get('is_primary_bot')})"
+    if user.get("is_bot") is False:
+        report(False, label, status, "this is a personal account: use the bot's token")
+    elif user.get("is_primary_bot") is False:
+        report(False, label, status, "not the owner's primary bot: Metaculus leaves it out of leaderboards and prizes")
+    else:
+        report(True, label, status)
 
 
-def gemini(key: str) -> None:
-    print("== Gemini models")
-    for model in gemini_models():
+def probe_model(name: str, keys: dict[str, str | None]) -> None:
+    provider, _, model = name.partition("/")
+    if provider == "gemini":
+        if not keys["GEMINI_API_KEY"]:
+            return
         status, text = call(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            {"x-goog-api-key": key},
+            {"x-goog-api-key": keys["GEMINI_API_KEY"]},
             {"contents": [{"parts": [{"text": PROMPT}]}]},
         )
-        report(status == 200, model, status, "" if status == 200 else text)
-
-
-def openai_style(label: str, url: str, key: str, model: str) -> None:
-    status, text = call(
-        url,
-        {"Authorization": f"Bearer {key}"},
-        {"model": model, "messages": [{"role": "user", "content": PROMPT}], "max_tokens": 200},
-    )
-    report(status == 200 and '"choices"' in text, f"{label} {model}", status, "" if status == 200 else text)
+        report(status == 200, name, status, "" if status == 200 else text)
+    elif provider in ENDPOINTS:
+        key = keys[f"{provider.upper()}_API_KEY"]
+        if not key:
+            return
+        status, text = call(
+            ENDPOINTS[provider],
+            {"Authorization": f"Bearer {key}"},
+            {"model": model, "messages": [{"role": "user", "content": PROMPT}], "max_tokens": 200},
+        )
+        ok = status == 200 and '"choices"' in text
+        report(ok, name, status, "" if ok else text)
+    else:
+        print(f"     not probed (no probe for this provider): {name}")
 
 
 def tavily(key: str) -> None:
     print("== Tavily credits")
     status, text = call("https://api.tavily.com/usage", {"Authorization": f"Bearer {key}"})
-    report(status == 200, "usage", status, text)
+    if status != 200:
+        report(False, "usage", status, text)
+        return
+    try:
+        data = json.loads(text)
+        key_part, account = data.get("key") or {}, data.get("account") or {}
+        used, limit = key_part.get("usage"), key_part.get("limit")
+        plan_used, plan_limit = account.get("plan_usage"), account.get("plan_limit")
+        paygo_used, paygo_limit = account.get("paygo_usage") or 0, account.get("paygo_limit") or 0
+    except (ValueError, AttributeError):
+        report(True, "usage", status, text)
+        return
+    key_out = limit is not None and used is not None and used >= limit
+    plan_out = (
+        plan_limit is not None and plan_used is not None and plan_used >= plan_limit
+        and paygo_used >= paygo_limit
+    )
+    detail = f"plan: used {plan_used} of {plan_limit}" + (f"; key: used {used} of {limit}" if limit is not None else "")
+    if key_out or plan_out:
+        report(False, "credits", status, detail + ": out of credits, the bot falls back to Google News headlines")
+    else:
+        report(True, "credits", status, detail)
 
 
 def main() -> int:
+    keys = {name: usable_key(name) for name in KEYS}
     reachable()
-    if os.getenv("METACULUS_TOKEN"):
-        metaculus(os.environ["METACULUS_TOKEN"])
-    if os.getenv("GEMINI_API_KEY"):
-        gemini(os.environ["GEMINI_API_KEY"])
-    if os.getenv("GROQ_API_KEY"):
-        print("== Groq (parses answers)")
-        openai_style("groq", "https://api.groq.com/openai/v1/chat/completions",
-                     os.environ["GROQ_API_KEY"], "openai/gpt-oss-20b")
-    if os.getenv("OPENROUTER_API_KEY"):
-        print("== OpenRouter (parses answers)")
-        openai_style("openrouter", "https://openrouter.ai/api/v1/chat/completions",
-                     os.environ["OPENROUTER_API_KEY"], "openrouter/free")
-    if os.getenv("TAVILY_API_KEY"):
-        tavily(os.environ["TAVILY_API_KEY"])
+    if keys["METACULUS_TOKEN"]:
+        metaculus(keys["METACULUS_TOKEN"])
+    if any(keys[name] for name in ("GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")):
+        print("== Models the bot uses")
+        for name in models_used():
+            probe_model(name, keys)
+    if keys["TAVILY_API_KEY"]:
+        tavily(keys["TAVILY_API_KEY"])
     missing = [name for name in ("METACULUS_TOKEN", "GEMINI_API_KEY", "TAVILY_API_KEY") if not os.getenv(name)]
     if missing:
         print("== Not set yet: " + ", ".join(missing))

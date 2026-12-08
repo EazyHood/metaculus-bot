@@ -4,17 +4,23 @@ A bot for the [FutureEval bot tournaments](https://www.metaculus.com/futureeval/
 
 ## What this copy changes
 
-**Who forecasts.** Each question gets three predictions and the template takes their median. The predictions come from two Gemini models on Google's free tier, `gemini-4-hydrogen` and `gemini-3.8-flash`, which take turns as the primary model, with `gemini-3.6-flash` as the last fallback. A model that answers with a rate limit twice is left alone for the rest of the run.
+**Who forecasts.** Each question gets three predictions and the template aggregates them: the median for binary and numeric questions, the mean for multiple choice. The predictions come from two Gemini models on Google's free tier, `gemini-4-hydrogen` and `gemini-3.8-flash`, which take turns as the primary model, with `gemini-3.6-flash` as the last fallback. A model that fails twice in a row with a rate limit, a timeout, a lost connection or an "overloaded" answer is left alone for the rest of the run, including by the predictions already waiting for it.
 
 Other free models do not forecast. On the Fall 2026 leaderboard of 2026-12-02 (81 scored questions), Metaculus's own same-prompt bots scored, per question: Gemini 3.8 Flash -3.1, Nemotron 3 Ultra -12.6, GPT-OSS 120B -16.4, and the bot that always answers the uniform distribution -17.3. A missed question scores 0, so when no Gemini model answers, the bot publishes nothing and tries again on the next run. Groq and OpenRouter keys, if present, are used only to turn an answer into numbers.
 
-**Research.** One pass per question with [Tavily](https://tavily.com): news of the last month, general web results, and the pages that the question itself links to (often the page that decides the answer). Without a Tavily key, or when Tavily fails, the bot falls back to Google News headlines.
+**One bad answer fails alone.** A multiple-choice answer is matched to the question's exact option names: spelling, quotes and dashes aside, and letters (A, B, `Option_C`) taken in the order of the options, since the template's prompt asks for `Option_A: Probability_A`. A numeric or date answer with repeated percentiles, which forecasting-tools 0.3.7 cannot turn into a CDF, has them spread by a millionth of the range. A prediction that still fails is dropped and the other two are kept, instead of the whole question failing.
 
-**When it runs.** Tournament questions open at random hours and stay open for 3 hours. GitHub's `schedule` trigger was not reliable enough here: with a 20-minute cron this repository got between 1 and 8 runs a day. So `run_bot_on_tournament.yaml` chains itself: each run forecasts, waits 25 minutes on an environment wait timer (no runner is held while it waits) and starts the next run. `chain_watchdog.yaml` restarts the chain if a link is lost.
+**Research.** One pass per question with [Tavily](https://tavily.com): news of the last month, general web results, and the pages that the question itself links to (often the page that decides the answer). Without a Tavily key, or when Tavily fails, the bot falls back to Google News headlines. The research of each question is kept for 6 hours in GitHub's cache, so a question that has to be tried again costs no credits, and nothing is researched once every model is resting. Anything shaped like an API key is redacted from the comment, because Metaculus refuses a comment that contains one, after the forecast is already in.
 
-**Which tournaments.** MiniBench, and the seasonal tournament that is open today, which the bot finds in the Metaculus API, so a new season needs no code change. A question that already has a forecast is skipped: the bot tournaments ask for one forecast per question.
+**When it runs.** Tournament questions open at random hours and stay open for 3 hours. GitHub's `schedule` trigger was not reliable enough here: with a 20-minute cron this repository got between 1 and 8 runs a day, and one a day in December 2026. So `run_bot_on_tournament.yaml` chains itself: each run forecasts, waits 25 minutes on an environment wait timer (no runner is held while it waits) and then `chain_keeper.py next` starts the next run, retrying for about ten minutes if GitHub's API fails. From 2 to 8 December 2026 the chain ran 332 links, 25.2 to 25.5 minutes apart while no key was stored (with keys, add the time spent forecasting). Starting it twice does not fork it: its concurrency group keeps a single waiting run. `chain_watchdog.yaml` restarts the chain if a link is lost, but it depends on the same unreliable schedule, so that can take hours. It happened once: on 7 December 2026 GitHub created a link that stayed "queued" without ever starting (and could not be cancelled), and the watchdog restarted the chain 2 h 25 min later. It now counts a run queued for more than 15 minutes as dead.
 
-**Cut criterion.** `cut_check.py` runs once a week. If the bot is below the median in two MiniBench rounds in a row, it disables the chain and opens an issue with the numbers.
+**Which tournaments.** MiniBench, and the seasonal tournament that is open today, which the bot finds in the Metaculus API (by the seasons' naming, or by a leaderboard for bots only), so a new season needs no code change. A question that already has a forecast is skipped: the bot tournaments ask for one forecast per question. The token must belong to the owner's primary bot: a personal account is refused, and a secondary bot (which Metaculus leaves out of leaderboards and prizes) is refused in the tournaments; it can still use the testing area and, by hand, the Metaculus Cup.
+
+**What is public.** The repository is public, and so are its Actions logs, while the questions are still open. The logs and the run page list the questions answered and the models used; the forecasts and the reasoning stay out of them, including the values that forecasting-tools quotes when a parse fails. The reasoning goes to Metaculus as a private comment, as the rules ask.
+
+**When something goes wrong.** If 6 of the last 30 runs of the chain failed, `chain_keeper.py` opens an issue (GitHub notifies the owner) and closes it once the runs succeed again.
+
+**Cut criterion.** `cut_check.py` runs once a day: the first run of the chain from 12:00 UTC starts it and waits for it before starting the next run, so a cut stops the bot at once. If the bot is below the median of the ranked bots in two MiniBench rounds in a row, it disables the chain and opens an issue with the numbers. A cut counts once: after the bot is started again, only the rounds that begin after the cut count.
 
 ## Setup
 
@@ -22,12 +28,12 @@ Repository secrets (`Settings → Secrets and variables → Actions`):
 
 | Secret | Needed | What for |
 | --- | --- | --- |
-| `METACULUS_TOKEN` | yes | The token of the **bot** account ([My Forecasting Bots](https://www.metaculus.com/accounts/settings/bots/)). A personal account's token is refused. |
+| `METACULUS_TOKEN` | yes | The token of the owner's first **bot** account ([My Forecasting Bots](https://www.metaculus.com/accounts/settings/bots/)). |
 | `GEMINI_API_KEY` | yes | The forecasts. Free, no card: [Google AI Studio](https://aistudio.google.com/apikey). |
-| `TAVILY_API_KEY` | recommended | The research. Free plan, 1,000 credits a month; the bot spends up to 3 per question. |
+| `TAVILY_API_KEY` | recommended | The research. Free plan, 1,000 credits a month; the bot spends up to 3 per question, once. |
 | `OPENROUTER_API_KEY`, `GROQ_API_KEY` | optional | Spare models to parse answers if the small Gemini models are unavailable. |
 
-The chain also needs an environment named `chain-timer` with a 25-minute wait timer (`Settings → Environments`).
+A key stored with a space or an invisible character is refused before anything uses it. The chain also needs an environment named `chain-timer` with a 25-minute wait timer (`Settings → Environments`).
 
 Optional repository variables: `FORECAST_MODELS` (comma-separated litellm model names; the first two take turns and the rest are fallbacks), `PREDICTIONS_PER_QUESTION` (default 3) and `TOURNAMENT_IDS` (replaces the tournament list).
 
@@ -35,15 +41,15 @@ Optional repository variables: `FORECAST_MODELS` (comma-separated litellm model 
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `run_bot_on_tournament.yaml` | chains itself | Forecasts on the open seasonal tournament and MiniBench. |
-| `chain_watchdog.yaml` | schedule | Restarts the chain if it stopped and keeps the scheduled workflows enabled. |
+| `run_bot_on_tournament.yaml` | chains itself | Forecasts on the open seasonal tournament and MiniBench, then starts the next run. |
+| `chain_watchdog.yaml` | schedule | Restarts the chain if it stopped, cancels a run stuck for hours, keeps the scheduled workflows enabled. |
+| `cut_check.yaml` | daily (from the chain, from 12:00 UTC) and on Wednesdays | Applies the cut criterion. |
 | `test_bot.yaml` | by hand | Forecasts on the unscored [bot testing area](https://www.metaculus.com/tournament/bot-testing-area/). The place to try a change. |
-| `probe_providers.yaml` | by hand | Checks that every service can be reached and that each stored key works. |
-| `cut_check.yaml` | weekly | Applies the cut criterion. |
-| `tests.yaml` | on push | Runs the whole bot against local stand-ins. No secret is used. |
+| `probe_providers.yaml` | by hand | Checks that every service can be reached and that each stored key works with the models the bot uses. |
+| `tests.yaml` | on push | Runs the offline tests below. No secret is used. |
 | `review_bot.yaml` | by hand | Scores the forecasts that have resolved. |
 
-To stop the bot: `Actions → Forecast on new AI tournament questions → ... → Disable workflow`.
+To stop the bot: `Actions → Forecast on new AI tournament questions → ... → Disable workflow`. To start it again: enable the workflow and run it once.
 
 ## Tests
 
@@ -52,9 +58,11 @@ uv sync --locked
 uv run python tests_local/test_ensemble.py
 uv run python tests_local/test_end_to_end.py
 uv run python tests_local/test_cut_check.py
+uv run python tests_local/test_chain_keeper.py
+uv run python tests_local/test_probe.py
 ```
 
-`test_end_to_end.py` runs `main.py` from start to finish, in every mode, against a local stand-in for the Metaculus API, Tavily and Google News, with the models replaced where the library would call a provider. It needs no key and fails if anything tries to leave the machine.
+`test_end_to_end.py` runs `main.py` from start to finish, in every mode, against a local stand-in for the Metaculus API, Tavily and Google News, with the models replaced where the library would call a provider. Every model call takes a few milliseconds, so concurrent predictions queue the way real ones do. It needs no key and fails if anything tries to leave the machine. `test_chain_keeper.py` checks the relay, the watchdog, the daily cut check and the failure issue against a stand-in for the GitHub API.
 
 ---
 

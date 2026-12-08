@@ -1,7 +1,8 @@
 name: Offline tests
 
 # Runs the whole bot against local stand-ins for Metaculus, Tavily, Google News and
-# the models. No secret is used and nothing is published.
+# the models, and the chain keeper, the cut criterion and the probe against
+# stand-ins for GitHub and the providers. No secret is used and nothing is published.
 
 on:
   push:
@@ -40,3 +41,7 @@ jobs:
         run: uv run python tests_local/test_end_to_end.py
       - name: Cut criterion
         run: uv run python tests_local/test_cut_check.py
+      - name: Chain keeper and watchdog
+        run: uv run python tests_local/test_chain_keeper.py
+      - name: Provider probe
+        run: uv run python tests_local/test_probe.py
