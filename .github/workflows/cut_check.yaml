@@ -1,8 +1,13 @@
 name: Cut criterion
 
-# Once a week: if the bot was below the median in two MiniBench rounds in a row,
-# disable the forecasting chain and open an issue with the numbers.
-# The rule is written out in cut_check.py. Running it by hand only reports.
+# If the bot was below the median in two MiniBench rounds in a row, disable the
+# forecasting chain and open an issue with the numbers. The rule is written out in
+# cut_check.py.
+#
+# The chain starts this workflow once a day, in its first run from 12:00 UTC (with
+# enforce), and waits for it before starting the next run, because GitHub's schedule
+# fires rarely in this repository; the Wednesday schedule is a second chance.
+# Running it by hand only reports, unless "enforce" is ticked.
 
 on:
   schedule:
@@ -14,6 +19,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: cut-check
+  cancel-in-progress: false
+
 permissions:
   contents: read
   actions: write
@@ -22,7 +31,7 @@ permissions:
 jobs:
   cut_check:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

@@ -1,16 +1,17 @@
 name: Keep the forecasting chain alive
 
-# `run_bot_on_tournament.yaml` restarts itself every half hour. This watchdog is
-# the safety net: whenever GitHub runs it (a few times a day in this repository),
-# it starts the chain again if no run is alive and cancels a run that got stuck.
+# `run_bot_on_tournament.yaml` starts itself again every 25 minutes. This watchdog is
+# the safety net (chain_keeper.py watchdog): it restarts the chain if no run of it is
+# alive, cancels a run stuck for hours and opens an issue if the chain keeps failing.
 #
-# It is also what keeps the schedule itself enabled: GitHub disables scheduled
-# workflows of a public repository after 60 days without activity, and enabling
-# the workflow again resets that count.
+# GitHub's schedule fires rarely in this repository (a cron of 72 a day gave 1 to 8
+# runs a day, and this watchdog none in its first 13 hours), so the cron asks often
+# and every run that does fire is useful. Starting the chain twice is harmless: its
+# concurrency group keeps a single pending run.
 
 on:
   schedule:
-    - cron: "13,43 * * * *"
+    - cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -19,52 +20,20 @@ concurrency:
 
 permissions:
   actions: write
+  issues: write
+  contents: read
 
 jobs:
   watchdog:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      GH_TOKEN: ${{ github.token }}
-      CHAIN: run_bot_on_tournament.yaml
-      # A healthy run lives about 27 minutes, and at most 50 + 25 + 5.
-      STUCK_AFTER_MINUTES: "100"
+    timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            chain_keeper.py
+          sparse-checkout-cone-mode: false
       - name: Restart the chain if it stopped
-        run: |
-          set -euo pipefail
-          state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$CHAIN" --jq .state)
-          if [ "$state" != "active" ]; then
-            # Disabling the chain workflow is how the bot is stopped: respect it.
-            echo "The chain workflow is '$state': leaving it stopped." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          now=$(date -u +%s)
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$CHAIN/runs?per_page=30" \
-            --jq '.workflow_runs[] | select(.status != "completed") | [.id, .status, .created_at] | @tsv' > alive.tsv
-          fresh=0
-          while IFS=$'\t' read -r id status created; do
-            [ -n "$id" ] || continue
-            age=$(( (now - $(date -u -d "$created" +%s)) / 60 ))
-            if [ "$age" -gt "$STUCK_AFTER_MINUTES" ]; then
-              echo "Run $id has been '$status' for $age minutes: cancelling it." | tee -a "$GITHUB_STEP_SUMMARY"
-              gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" > /dev/null \
-                || gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/force-cancel" > /dev/null \
-                || true
-            else
-              fresh=$((fresh + 1))
-            fi
-          done < alive.tsv
-          if [ "$fresh" -eq 0 ]; then
-            echo "No chain run is alive: starting one." | tee -a "$GITHUB_STEP_SUMMARY"
-            gh workflow run "$CHAIN" --repo "$GITHUB_REPOSITORY" --ref main -f chain=true
-          else
-            echo "The chain is alive: $fresh run(s) in progress." | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Keep the scheduled workflows enabled
-        if: always()
-        run: |
-          for workflow in chain_watchdog.yaml cut_check.yaml; do
-            gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/enable" > /dev/null \
-              && echo "$workflow stays enabled"
-          done
+        run: python3 chain_keeper.py watchdog
+        env:
+          GH_TOKEN: ${{ github.token }}

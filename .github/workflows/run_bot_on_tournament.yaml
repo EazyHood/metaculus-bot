@@ -2,13 +2,17 @@ name: Forecast on new AI tournament questions
 
 # Tournament questions open at random hours and stay open for 3 hours, so the bot
 # has to look every half hour, day and night. GitHub's `schedule` cannot do that
-# here: with a 20-minute cron this repository got 1 to 8 runs a day (72 expected).
+# here: with a 20-minute cron this repository got 1 to 8 runs a day (72 expected),
+# and one a day in December 2026.
 #
-# So the workflow chains itself. Each run forecasts, waits 25 minutes on an
-# environment timer (no runner is held while it waits) and then starts the next
-# run. `chain_watchdog.yaml` restarts the chain if a link is ever lost.
+# So the workflow chains itself. Each run forecasts, waits 25 minutes on the timer of
+# the `chain-timer` environment (no runner is held while it waits) and then starts
+# the next run (chain_keeper.py next). On 2-3 Dec 2026 the chain ran 30 links in a
+# row, 25.2 to 25.5 minutes apart. `chain_watchdog.yaml` restarts it if a link is
+# ever lost, but it runs on the schedule, so it may take hours to notice.
 #
 # To stop the bot: Actions -> this workflow -> "..." -> Disable workflow.
+# To start it again: enable the workflow, then run it once ("Run workflow").
 
 on:
   workflow_dispatch:
@@ -19,8 +23,8 @@ on:
         default: true
 
 # One run at a time. A run stays in progress while its last job waits on the timer,
-# so a run started meanwhile queues behind it and only the newest queued run is
-# kept. The chain cannot fork into two.
+# so a run started meanwhile waits behind it, and GitHub keeps only the newest
+# waiting run: an extra start replaces the pending one. The chain cannot fork.
 concurrency:
   group: tournament-chain
   cancel-in-progress: false
@@ -32,7 +36,12 @@ jobs:
   forecast_job:
     runs-on: ubuntu-latest
     timeout-minutes: 50
+    outputs:
+      started_at: ${{ steps.clock.outputs.started_at }}
     steps:
+      - name: Note the start time
+        id: clock
+        run: echo "started_at=$(date -u +%s)" >> "$GITHUB_OUTPUT"
       - name: Check that the bot has its token
         id: ready
         run: |
@@ -59,10 +68,21 @@ jobs:
           version: "0.13.1"
       - name: Install dependencies
         if: steps.ready.outputs.ok == 'true'
-        run: uv sync --locked
+        run: timeout -k 30s 10m uv sync --locked
+      # The research of each question is kept for the next runs (main.py drops what
+      # is older than 6 hours), so a question tried again spends no Tavily credits.
+      - name: Restore the research of earlier runs
+        if: steps.ready.outputs.ok == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: research_cache.json
+          key: research-${{ github.run_id }}
+          restore-keys: research-
       - name: Run bot
         if: steps.ready.outputs.ok == 'true'
-        run: uv run python main.py
+        # `timeout` ends a run that hangs as a failed step, inside the job's limit.
+        run: timeout -k 30s 45m uv run python main.py
         # Secrets: Settings --> Secrets and variables --> Actions.
         # METACULUS_TOKEN and GEMINI_API_KEY are required. TAVILY_API_KEY adds the
         # research. The other keys are optional (see README).
@@ -79,6 +99,14 @@ jobs:
           FORECAST_MODELS: ${{ vars.FORECAST_MODELS }}
           TOURNAMENT_IDS: ${{ vars.TOURNAMENT_IDS }}
           PREDICTIONS_PER_QUESTION: ${{ vars.PREDICTIONS_PER_QUESTION }}
+          RESEARCH_CACHE_FILE: research_cache.json
+      - name: Keep the research for the next runs
+        if: always() && steps.ready.outputs.ok == 'true' && hashFiles('research_cache.json') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: research_cache.json
+          key: research-${{ github.run_id }}-${{ github.run_attempt }}
 
   next_link:
     name: Wait 25 minutes, then start the next run
@@ -86,7 +114,10 @@ jobs:
     # Runs after a failed forecast too. A cancelled run ends the chain.
     if: ${{ !cancelled() && inputs.chain }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Up to 20 minutes of waiting if the timer did not hold, up to 6 for the daily cut
+    # criterion, and about 26 of retries if GitHub's API is down (15 in
+    # chain_keeper.py, 11 in the fallback below).
+    timeout-minutes: 70
     # The environment exists for its 25-minute wait timer. `deployment: false`
     # keeps the timer and creates no deployment record.
     environment:
@@ -94,26 +125,37 @@ jobs:
       deployment: false
     permissions:
       actions: write
+      issues: write
+      contents: read
     steps:
+      - name: Get the chain keeper
+        id: checkout
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            chain_keeper.py
+          sparse-checkout-cone-mode: false
       - name: Start the next run
         env:
           GH_TOKEN: ${{ github.token }}
+          FORECAST_STARTED_AT: ${{ needs.forecast_job.outputs.started_at }}
         run: |
-          # If the environment ever loses its wait timer, this job would start at
-          # once and the chain would spin. Refuse to go on in that case: the
-          # watchdog then restarts the chain at its own slow pace.
-          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
-          waited=$(( ($(date -u +%s) - $(date -u -d "$started" +%s)) / 60 ))
-          if [ "$waited" -lt 20 ]; then
-            echo "This run is $waited minutes old: the chain-timer environment did not hold the 25-minute wait. Not starting the next run." | tee -a "$GITHUB_STEP_SUMMARY" >&2
-            exit 1
+          if [ -f chain_keeper.py ] && python3 chain_keeper.py next; then
+            exit 0
           fi
-          for attempt in 1 2 3 4 5; do
+          # The checkout or the keeper failed: keep the chain going with the bare
+          # minimum. A second start is harmless (the concurrency group keeps one).
+          echo "The chain keeper did not start the next run; starting it directly." >&2
+          if [ -n "$FORECAST_STARTED_AT" ]; then
+            age=$(( $(date -u +%s) - FORECAST_STARTED_AT ))
+            if [ "$age" -lt 1200 ]; then sleep $(( 1200 - age )); fi
+          fi
+          for attempt in 1 2 3 4 5 6; do
             if gh workflow run run_bot_on_tournament.yaml \
               --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f chain=true; then
               exit 0
             fi
-            sleep $((attempt * 20))
+            sleep $((attempt * 30))
           done
-          echo "Could not start the next run. The watchdog will." >&2
           exit 1
